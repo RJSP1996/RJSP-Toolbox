@@ -12,13 +12,20 @@ import {
   RotateCcw,
   FileDown,
   TrendingDown,
+  ListChecks,
+  History,
+  Gamepad2,
+  Briefcase,
+  BatteryCharging,
+  Shield,
 } from 'lucide-react';
-import { formatBytes } from '../core/engine';
+import { formatBytes, OPTIMIZATION_PRESETS } from '../core/engine';
 import type {
   AppSettings,
   BackupEntry,
   OptimizationBaseline,
   OptimizationModule,
+  OptimizationPresetId,
   OptimizationSummary,
   SystemMetrics,
   TabId,
@@ -37,7 +44,11 @@ interface SystemOptimizerTabProps {
   progressPercent: number;
   activeStepLabel: string;
   lastSummary: OptimizationSummary | null;
+  activePresetId?: OptimizationPresetId | null;
   onRunFullOptimize: () => void;
+  onOpenPreviewChecklist: () => void;
+  onApplyPreset: (presetId: OptimizationPresetId) => void;
+  onOpenRollbackHistory: () => void;
   onRestoreBackup: (backupId: string) => void;
   onExportAuditReport: (format: 'json' | 'txt') => void;
   onNavigateTab: (tab: TabId) => void;
@@ -56,7 +67,11 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
   progressPercent,
   activeStepLabel,
   lastSummary,
+  activePresetId,
   onRunFullOptimize,
+  onOpenPreviewChecklist,
+  onApplyPreset,
+  onOpenRollbackHistory,
   onRestoreBackup,
   onExportAuditReport,
   onNavigateTab,
@@ -126,7 +141,17 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={onOpenPreviewChecklist}
+              disabled={isOptimizing}
+              className="btn-press flex h-11 items-center gap-2 rounded-lg border border-[#343842] bg-[#262930] px-4 text-xs font-semibold text-[#E5E7EB] hover:bg-[#2E323B] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+            >
+              <ListChecks className="h-4 w-4 text-[var(--accent-text)]" aria-hidden="true" />
+              <span>Review Checklist</span>
+            </button>
+
             <button
               type="button"
               onClick={onRunFullOptimize}
@@ -272,6 +297,78 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
         </div>
       </section>
 
+      {/* Optimization Preset Profiles */}
+      <section aria-label="Optimization preset profiles" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-[#D1D5DB]">Quick Optimization Presets</h2>
+          <span className="text-xs text-[#888E9B]">
+            One-click workload tuning with automatic rollback snapshot
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {OPTIMIZATION_PRESETS.map((preset) => {
+            const isActive = activePresetId === preset.id;
+            const PresetIcon =
+              preset.id === 'gaming-boost'
+                ? Gamepad2
+                : preset.id === 'max-battery'
+                  ? BatteryCharging
+                  : preset.id === 'quiet-private'
+                    ? Shield
+                    : Briefcase;
+            return (
+              <div
+                key={preset.id}
+                className={`flex flex-col justify-between rounded-xl border p-4 transition-colors ${
+                  isActive
+                    ? 'border-[var(--accent-primary)] bg-[#232730]'
+                    : 'border-[#2E3138] bg-[#1C1E22] hover:bg-[#202329]'
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <PresetIcon
+                        className={`h-4 w-4 shrink-0 ${
+                          isActive ? 'text-[var(--accent-text)]' : 'text-[#888E9B]'
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <h3 className="text-sm font-semibold text-[#F3F4F6]">{preset.name}</h3>
+                    </div>
+                  </div>
+                  <div className="mt-1 text-[11px] font-medium text-[var(--accent-text)]">
+                    {preset.tagline}
+                  </div>
+                  <p className="mt-1.5 text-xs leading-relaxed text-[#9BA1AE]">
+                    {preset.description}
+                  </p>
+                </div>
+
+                <div className="mt-4 flex items-center justify-between border-t border-[#2A2D34] pt-3">
+                  <span className="font-mono text-[10px] uppercase tracking-wide text-[#7C8290]">
+                    {preset.badgeText}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onApplyPreset(preset.id)}
+                    className={`btn-press inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap ${
+                      isActive
+                        ? 'border border-[#2F3B36] bg-[#1C2622] text-[#34D399]'
+                        : 'border border-[#343842] bg-[#262930] text-[#E5E7EB] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white'
+                    }`}
+                  >
+                    {isActive && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
+                    <span>{isActive ? 'Active' : 'Apply Preset'}</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       {/* Before vs After Optimization Benchmark Comparison */}
       <section
         aria-label="Before and after optimization benchmark comparison"
@@ -394,7 +491,15 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={onOpenRollbackHistory}
+              className="btn-press inline-flex h-7 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-2.5 text-[11px] font-medium text-[#E5E7EB] hover:bg-[#2E323B] whitespace-nowrap"
+            >
+              <History className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+              <span>View Full History ({backups.length})</span>
+            </button>
             <button
               type="button"
               onClick={() => onExportAuditReport('json')}

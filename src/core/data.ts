@@ -517,5 +517,7 @@ export function createInitialToolboxState(): ToolboxState {
     appxPackages,
     backups: [],
     settings: { ...DEFAULT_APP_SETTINGS },
+    activePresetId: null,
+    activeDnsProviderId: 'cloudflare',
   };
 }

@@ -149,6 +149,11 @@ export function loadPersistedState(): ToolboxState {
       appxPackages:
         Array.isArray(parsed.appxPackages) ? parsed.appxPackages : initial.appxPackages,
       backups: Array.isArray(parsed.backups) ? parsed.backups : initial.backups,
+      activePresetId: parsed.activePresetId ?? initial.activePresetId,
+      activeDnsProviderId:
+        typeof parsed.activeDnsProviderId === 'string' && parsed.activeDnsProviderId.length > 0
+          ? parsed.activeDnsProviderId
+          : initial.activeDnsProviderId,
     };
   } catch {
     return initial;

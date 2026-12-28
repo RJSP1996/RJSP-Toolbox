@@ -1,4 +1,11 @@
-export type TabId = 'optimizer' | 'monitor' | 'startup' | 'junk' | 'uninstaller' | 'privacy';
+export type TabId =
+  | 'optimizer'
+  | 'monitor'
+  | 'startup'
+  | 'junk'
+  | 'network'
+  | 'uninstaller'
+  | 'privacy';
 
 export type AccentTheme = 'blue' | 'emerald' | 'amber' | 'indigo';
 
@@ -134,7 +141,9 @@ export interface BackupEntry {
     | 'recycle-quarantine'
     | 'privacy-tweak-backup'
     | 'appx-remove'
-    | 'power-plan';
+    | 'power-plan'
+    | 'preset-profile'
+    | 'network-dns';
   title: string;
   detail: string;
   targetIds?: string[];
@@ -177,6 +186,49 @@ export interface AppSettings {
   duplicateScanFolders: string[];
 }
 
+export type OptimizationPresetId =
+  | 'balanced-work'
+  | 'gaming-boost'
+  | 'max-battery'
+  | 'quiet-private';
+
+export interface OptimizationChecklistOptions {
+  cleanJunk: boolean;
+  optimizeStartup: boolean;
+  trimMemory: boolean;
+  hardenPrivacy: boolean;
+  flushDns: boolean;
+}
+
+export interface HealthScoreFactor {
+  id: string;
+  label: string;
+  deduction: number;
+  maxDeduction: number;
+  status: 'good' | 'warn' | 'critical';
+  detail: string;
+  targetTab: TabId;
+}
+
+export interface SystemHealthScore {
+  score: number;
+  grade: 'Optimal' | 'Good' | 'Fair' | 'Needs Attention';
+  factors: HealthScoreFactor[];
+}
+
+export interface OptimizationPreset {
+  id: OptimizationPresetId;
+  name: string;
+  tagline: string;
+  description: string;
+  powerPlanId: PowerPlanId;
+  enableTweakIds: string[];
+  disableStartupIds: string[];
+  trimMemory: boolean;
+  flushDns: boolean;
+  badgeText: string;
+}
+
 export interface ToolboxState {
   metrics: SystemMetrics;
   baseline: OptimizationBaseline;
@@ -190,4 +242,6 @@ export interface ToolboxState {
   appxPackages: AppxPackageItem[];
   backups: BackupEntry[];
   settings: AppSettings;
+  activePresetId?: OptimizationPresetId | null;
+  activeDnsProviderId?: string;
 }

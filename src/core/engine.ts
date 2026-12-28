@@ -3,6 +3,9 @@ import type {
   AppxPackageItem,
   InstalledProgram,
   JunkCategory,
+  OptimizationChecklistOptions,
+  OptimizationPreset,
+  OptimizationPresetId,
   OptimizationSummary,
   PowerPlanId,
   PowerPlanOption,
@@ -10,6 +13,7 @@ import type {
   ScannedFileItem,
   StartupImpact,
   StartupItem,
+  SystemHealthScore,
   ToolboxState,
   UninstallResult,
 } from './types';
@@ -295,7 +299,10 @@ export function restoreSafetyBackup(state: ToolboxState, backupId: string): Tool
   }
 
   let nextStartup = state.startupItems;
-  if (target.kind === 'startup-backup' && target.targetIds?.length) {
+  if (
+    (target.kind === 'startup-backup' || target.kind === 'preset-profile') &&
+    target.targetIds?.length
+  ) {
     const idSet = new Set(target.targetIds);
     nextStartup = state.startupItems.map((item) =>
       idSet.has(item.id) ? { ...item, enabled: true } : item
@@ -303,7 +310,10 @@ export function restoreSafetyBackup(state: ToolboxState, backupId: string): Tool
   }
 
   let nextTweaks = state.privacyTweaks;
-  if (target.kind === 'privacy-tweak-backup' && target.targetIds?.length) {
+  if (
+    (target.kind === 'privacy-tweak-backup' || target.kind === 'preset-profile') &&
+    target.targetIds?.length
+  ) {
     const idSet = new Set(target.targetIds);
     nextTweaks = state.privacyTweaks.map((tw) =>
       idSet.has(tw.id) ? { ...tw, enabled: false } : tw
@@ -312,6 +322,7 @@ export function restoreSafetyBackup(state: ToolboxState, backupId: string): Tool
 
   return {
     ...state,
+    activePresetId: target.kind === 'preset-profile' ? null : state.activePresetId,
     startupItems: nextStartup,
     privacyTweaks: nextTweaks,
     backups: state.backups.map((b) => (b.id === backupId ? { ...b, restored: true } : b)),
@@ -403,53 +414,320 @@ export function parseSettingsProfile(raw: string, fallback: AppSettings): AppSet
   };
 }
 
-export function runFullAutoOptimization(
+export const OPTIMIZATION_PRESETS: OptimizationPreset[] = [
+  {
+    id: 'balanced-work',
+    name: 'Balanced Work',
+    tagline: 'Quiet & responsive productivity',
+    description: 'Balances CPU boost with cool thermals, trims standby RAM, and disables heavy background updaters while keeping cloud sync active.',
+    powerPlanId: 'balanced',
+    enableTweakIds: ['tw-ad-id', 'tw-bing-search'],
+    disableStartupIds: ['st-adobe'],
+    trimMemory: true,
+    flushDns: true,
+    badgeText: 'Balanced',
+  },
+  {
+    id: 'gaming-boost',
+    name: 'Gaming Boost',
+    tagline: 'Lowest latency & peak clocks',
+    description: 'Activates Ultimate Performance power plan, pauses non-essential startup launchers, disables SysMain & telemetry overhead, flushes DNS, and trims RAM.',
+    powerPlanId: 'ultimate-performance',
+    enableTweakIds: ['tw-diagtrack', 'tw-sysmain', 'tw-wersvc', 'tw-bing-search'],
+    disableStartupIds: ['st-adobe', 'st-teams', 'st-spotify', 'st-onedrive'],
+    trimMemory: true,
+    flushDns: true,
+    badgeText: 'Performance',
+  },
+  {
+    id: 'max-battery',
+    name: 'Max Battery',
+    tagline: 'Extended laptop runtime',
+    description: 'Switches to Power Saver scheme, silences background telemetry and crash uploads, and disables heavy startup entries to cut idle drain.',
+    powerPlanId: 'power-saver',
+    enableTweakIds: ['tw-diagtrack', 'tw-wersvc', 'tw-suggestions', 'tw-ad-id'],
+    disableStartupIds: ['st-adobe', 'st-teams', 'st-steam', 'st-spotify'],
+    trimMemory: true,
+    flushDns: false,
+    badgeText: 'Efficiency',
+  },
+  {
+    id: 'quiet-private',
+    name: 'Quiet & Private',
+    tagline: 'Minimal telemetry & tracking',
+    description: 'Applies all recommended Windows privacy hardening rules, disables promoted content and Bing Start web lookups, and keeps fans quiet on Balanced power.',
+    powerPlanId: 'balanced',
+    enableTweakIds: ['tw-diagtrack', 'tw-ad-id', 'tw-bing-search', 'tw-wersvc', 'tw-suggestions'],
+    disableStartupIds: ['st-adobe', 'st-teams'],
+    trimMemory: false,
+    flushDns: true,
+    badgeText: 'Hardened',
+  },
+];
+
+export function calculateSystemHealthScore(state: ToolboxState): SystemHealthScore {
+  const junkBytes = state.junkCategories.reduce((sum, c) => sum + c.sizeBytes, 0);
+  const junkGb = junkBytes / 1024 ** 3;
+  const junkDeduction = Math.min(25, Math.round(junkGb * 6));
+
+  const highStartup = state.startupItems.filter((s) => s.enabled && s.impact === 'high').length;
+  const medStartup = state.startupItems.filter((s) => s.enabled && s.impact === 'medium' && !s.essential).length;
+  const startupDeduction = Math.min(25, highStartup * 8 + medStartup * 4);
+
+  const memPct = state.metrics.memoryTotalGb > 0
+    ? (state.metrics.memoryUsedGb / state.metrics.memoryTotalGb) * 100
+    : 0;
+  const memDeduction = memPct <= 50 ? 0 : Math.min(20, Math.round((memPct - 50) * 0.55));
+
+  const recommendedTweaks = state.privacyTweaks.filter((t) => t.recommended);
+  const unappliedRecommended = recommendedTweaks.filter((t) => !t.enabled).length;
+  const privacyDeduction =
+    recommendedTweaks.length > 0
+      ? Math.round((unappliedRecommended / recommendedTweaks.length) * 20)
+      : 0;
+
+  const duplicateCount = state.scannedFiles.filter((f) => f.kind === 'duplicate').length;
+  const dupDeduction = Math.min(10, duplicateCount * 3);
+
+  const score = Math.max(
+    10,
+    Math.min(100, 100 - junkDeduction - startupDeduction - memDeduction - privacyDeduction - dupDeduction)
+  );
+
+  const grade: SystemHealthScore['grade'] =
+    score >= 88 ? 'Optimal' : score >= 70 ? 'Good' : score >= 50 ? 'Fair' : 'Needs Attention';
+
+  return {
+    score,
+    grade,
+    factors: [
+      {
+        id: 'junk',
+        label: 'Temporary Junk',
+        deduction: junkDeduction,
+        maxDeduction: 25,
+        status: junkDeduction === 0 ? 'good' : junkDeduction <= 12 ? 'warn' : 'critical',
+        detail: junkBytes > 0 ? `${formatBytes(junkBytes)} reclaimable` : 'Clean',
+        targetTab: 'junk',
+      },
+      {
+        id: 'startup',
+        label: 'Startup Impact',
+        deduction: startupDeduction,
+        maxDeduction: 25,
+        status: startupDeduction === 0 ? 'good' : startupDeduction <= 12 ? 'warn' : 'critical',
+        detail:
+          highStartup > 0
+            ? `${highStartup} high-impact active`
+            : medStartup > 0
+              ? `${medStartup} medium active`
+              : 'Boot tuned',
+        targetTab: 'startup',
+      },
+      {
+        id: 'memory',
+        label: 'Memory Pressure',
+        deduction: memDeduction,
+        maxDeduction: 20,
+        status: memDeduction <= 4 ? 'good' : memDeduction <= 12 ? 'warn' : 'critical',
+        detail: `${Math.round(memPct)}% allocated`,
+        targetTab: 'monitor',
+      },
+      {
+        id: 'privacy',
+        label: 'Privacy Hardening',
+        deduction: privacyDeduction,
+        maxDeduction: 20,
+        status: privacyDeduction === 0 ? 'good' : privacyDeduction <= 10 ? 'warn' : 'critical',
+        detail:
+          unappliedRecommended === 0
+            ? 'All recommended active'
+            : `${unappliedRecommended} recommended off`,
+        targetTab: 'privacy',
+      },
+      {
+        id: 'duplicates',
+        label: 'Duplicate Files',
+        deduction: dupDeduction,
+        maxDeduction: 10,
+        status: dupDeduction === 0 ? 'good' : 'warn',
+        detail: duplicateCount === 0 ? 'No duplicates found' : `${duplicateCount} duplicate(s)`,
+        targetTab: 'junk',
+      },
+    ],
+  };
+}
+
+export function applyOptimizationPreset(
   state: ToolboxState,
+  presetId: OptimizationPresetId,
+  nowIso: string
+): { nextState: ToolboxState; preset: OptimizationPreset; changedSummary: string } {
+  const preset = OPTIMIZATION_PRESETS.find((p) => p.id === presetId) ?? OPTIMIZATION_PRESETS[0];
+
+  const nextPlans = switchPowerPlan(state.powerPlans, preset.powerPlanId);
+
+  const enableSet = new Set(preset.enableTweakIds);
+  const newlyEnabledTweaks: string[] = [];
+  const nextTweaks = state.privacyTweaks.map((tw) => {
+    if (enableSet.has(tw.id) && !tw.enabled) {
+      newlyEnabledTweaks.push(tw.id);
+      return { ...tw, enabled: true };
+    }
+    return tw;
+  });
+
+  const disableSet = new Set(preset.disableStartupIds);
+  const newlyDisabledStartup: string[] = [];
+  const nextStartup = state.startupItems.map((item) => {
+    if (disableSet.has(item.id) && item.enabled && !item.essential) {
+      newlyDisabledStartup.push(item.id);
+      return { ...item, enabled: false };
+    }
+    return item;
+  });
+
+  const memoryFreedMb = preset.trimMemory
+    ? Math.max(
+        260,
+        Math.round((state.metrics.memoryUsedGb - Math.max(4.6, state.metrics.memoryUsedGb - 0.9)) * 1024)
+      )
+    : 0;
+  const nextMemoryUsedGb = Number(
+    Math.max(4.6, state.metrics.memoryUsedGb - memoryFreedMb / 1024).toFixed(1)
+  );
+  const nextBootSeconds = calculateEstimatedBootSeconds(nextStartup);
+  const planName = nextPlans.find((p) => p.id === preset.powerPlanId)?.name ?? preset.powerPlanId;
+
+  const parts: string[] = [`Power: ${planName}`];
+  if (newlyEnabledTweaks.length > 0) parts.push(`${newlyEnabledTweaks.length} tweaks applied`);
+  if (newlyDisabledStartup.length > 0) parts.push(`${newlyDisabledStartup.length} startups paused`);
+  if (memoryFreedMb > 0) parts.push(`${memoryFreedMb} MB RAM trimmed`);
+  if (preset.flushDns) parts.push('DNS flushed');
+
+  const changedSummary = parts.join(' · ');
+
+  const newBackups = [
+    {
+      id: `bk-preset-${presetId}-${nowIso}`,
+      timestamp: nowIso,
+      kind: 'preset-profile' as const,
+      title: `Applied Preset: ${preset.name}`,
+      detail: changedSummary,
+      targetIds: [...newlyDisabledStartup, ...newlyEnabledTweaks],
+      restorable: newlyDisabledStartup.length > 0 || newlyEnabledTweaks.length > 0,
+      restored: false,
+    },
+    ...state.backups,
+  ].slice(0, 100);
+
+  return {
+    preset,
+    changedSummary,
+    nextState: {
+      ...state,
+      activePresetId: presetId,
+      powerPlans: nextPlans,
+      privacyTweaks: nextTweaks,
+      startupItems: nextStartup,
+      backups: newBackups,
+      metrics: {
+        ...state.metrics,
+        memoryUsedGb: nextMemoryUsedGb,
+        memoryFreedMbSession: state.metrics.memoryFreedMbSession + memoryFreedMb,
+        estimatedBootSeconds: nextBootSeconds,
+        cpuUsagePercent:
+          presetId === 'gaming-boost'
+            ? Math.max(8, state.metrics.cpuUsagePercent - 4)
+            : presetId === 'max-battery'
+              ? Math.max(6, state.metrics.cpuUsagePercent - 6)
+              : state.metrics.cpuUsagePercent,
+      },
+    },
+  };
+}
+
+export function runSelectedOptimizationSteps(
+  state: ToolboxState,
+  options: OptimizationChecklistOptions,
   nowIso: string
 ): { nextState: ToolboxState; summary: OptimizationSummary } {
-  const safeCategories = state.junkCategories.map((c) =>
-    c.safeAutoClean && c.sizeBytes > 0 ? { ...c, selected: true } : c
-  );
-  const junkRes = cleanSelectedJunk(safeCategories);
-  const startupRes = autoOptimizeStartupItems(state.startupItems);
-  const privacyRes = optimizeRecommendedPrivacyTweaks(state.privacyTweaks);
+  let nextJunk = state.junkCategories;
+  let junkCleanedBytes = 0;
+  let filesRemoved = 0;
 
-  const memoryFreedMb = Math.max(
-    420,
-    Math.round((state.metrics.memoryUsedGb - Math.max(4.8, state.metrics.memoryUsedGb - 1.3)) * 1024)
-  );
+  if (options.cleanJunk) {
+    const safeCategories = state.junkCategories.map((c) =>
+      c.safeAutoClean && c.sizeBytes > 0 ? { ...c, selected: true } : c
+    );
+    const junkRes = cleanSelectedJunk(safeCategories);
+    nextJunk = junkRes.categories;
+    junkCleanedBytes = junkRes.cleanedBytes;
+    filesRemoved = junkRes.filesRemoved;
+  }
+
+  let nextStartup = state.startupItems;
+  let disabledIds: string[] = [];
+  let disabledCount = 0;
+  let bootSavedSeconds = 0;
+
+  if (options.optimizeStartup) {
+    const startupRes = autoOptimizeStartupItems(state.startupItems);
+    nextStartup = startupRes.items;
+    disabledIds = startupRes.disabledIds;
+    disabledCount = startupRes.disabledCount;
+    bootSavedSeconds = startupRes.bootSavedSeconds;
+  }
+
+  let nextTweaks = state.privacyTweaks;
+  let appliedTweakIds: string[] = [];
+
+  if (options.hardenPrivacy) {
+    const privacyRes = optimizeRecommendedPrivacyTweaks(state.privacyTweaks);
+    nextTweaks = privacyRes.tweaks;
+    appliedTweakIds = privacyRes.appliedIds;
+  }
+
+  const memoryFreedMb = options.trimMemory
+    ? Math.max(
+        420,
+        Math.round((state.metrics.memoryUsedGb - Math.max(4.8, state.metrics.memoryUsedGb - 1.3)) * 1024)
+      )
+    : 0;
   const nextMemoryUsedGb = Number(
     Math.max(4.8, state.metrics.memoryUsedGb - memoryFreedMb / 1024).toFixed(1)
   );
-  const nextBootSeconds = calculateEstimatedBootSeconds(startupRes.items);
-  const nextCpu = Math.max(9, state.metrics.cpuUsagePercent - 7);
+  const nextBootSeconds = calculateEstimatedBootSeconds(nextStartup);
+  const nextCpu = options.optimizeStartup || options.trimMemory
+    ? Math.max(9, state.metrics.cpuUsagePercent - 7)
+    : state.metrics.cpuUsagePercent;
 
   const newBackups = [...state.backups];
-  if (startupRes.disabledCount > 0 && state.settings.backupRegistryOnChange) {
+  if (disabledCount > 0 && state.settings.backupRegistryOnChange) {
     newBackups.unshift({
       id: `bk-opt-startup-${nowIso}`,
       timestamp: nowIso,
       kind: 'startup-backup',
-      title: `Backed Up ${startupRes.disabledCount} Startup Keys`,
-      detail: `Saved Run registry values before disabling startup entries (-${startupRes.bootSavedSeconds}s boot)`,
-      targetIds: startupRes.disabledIds,
+      title: `Backed Up ${disabledCount} Startup Keys`,
+      detail: `Saved Run registry values before disabling startup entries (-${bootSavedSeconds}s boot)`,
+      targetIds: disabledIds,
       restorable: true,
       restored: false,
     });
   }
-  if (privacyRes.appliedIds.length > 0 && state.settings.backupRegistryOnChange) {
+  if (appliedTweakIds.length > 0 && state.settings.backupRegistryOnChange) {
     newBackups.unshift({
       id: `bk-opt-privacy-${nowIso}`,
       timestamp: nowIso,
       kind: 'privacy-tweak-backup',
-      title: `Hardened ${privacyRes.appliedIds.length} Privacy & Service Tweaks`,
+      title: `Hardened ${appliedTweakIds.length} Privacy & Service Tweaks`,
       detail: 'Saved registry & service baseline prior to telemetry reduction',
-      targetIds: privacyRes.appliedIds,
+      targetIds: appliedTweakIds,
       restorable: true,
       restored: false,
     });
   }
-  if (junkRes.cleanedBytes > 0) {
+  if (junkCleanedBytes > 0) {
     newBackups.unshift({
       id: `bk-opt-junk-${nowIso}`,
       timestamp: nowIso,
@@ -457,45 +735,52 @@ export function runFullAutoOptimization(
       title: state.settings.quarantineToRecycleBin
         ? 'Quarantined Junk to Recycle Bin'
         : 'Cleaned Temporary Caches',
-      detail: `${junkRes.filesRemoved.toLocaleString()} files (${formatBytes(junkRes.cleanedBytes)}) processed silently`,
+      detail: `${filesRemoved.toLocaleString()} files (${formatBytes(junkCleanedBytes)}) processed silently`,
+      restorable: false,
+      restored: false,
+    });
+  }
+  if (options.flushDns) {
+    newBackups.unshift({
+      id: `bk-opt-dns-${nowIso}`,
+      timestamp: nowIso,
+      kind: 'network-dns',
+      title: 'Flushed Windows DNS Resolver Cache',
+      detail: 'Cleared stale DNS entries (ipconfig /flushdns) for cleaner routing',
       restorable: false,
       restored: false,
     });
   }
 
   const nextModules = state.modules.map((mod) => {
-    if (mod.id === 'disk-hygiene') {
+    if (mod.id === 'disk-hygiene' && options.cleanJunk) {
       return {
         ...mod,
         status: 'optimized' as const,
-        lastResult: `${formatBytes(junkRes.cleanedBytes)} reclaimed`,
+        lastResult: `${formatBytes(junkCleanedBytes)} reclaimed`,
       };
     }
-    if (mod.id === 'boot-accel') {
+    if (mod.id === 'boot-accel' && options.optimizeStartup) {
       return {
         ...mod,
         status: 'optimized' as const,
         lastResult:
-          startupRes.disabledCount > 0
-            ? `${startupRes.disabledCount} delayed (-${startupRes.bootSavedSeconds}s)`
-            : 'Boot sequence optimal',
+          disabledCount > 0 ? `${disabledCount} delayed (-${bootSavedSeconds}s)` : 'Boot sequence optimal',
       };
     }
-    if (mod.id === 'ram-cache') {
+    if (mod.id === 'ram-cache' && options.trimMemory) {
       return {
         ...mod,
         status: 'optimized' as const,
         lastResult: `${memoryFreedMb} MB trimmed`,
       };
     }
-    if (mod.id === 'privacy-hardening') {
+    if (mod.id === 'privacy-hardening' && options.hardenPrivacy) {
       return {
         ...mod,
         status: 'optimized' as const,
         lastResult:
-          privacyRes.appliedIds.length > 0
-            ? `${privacyRes.appliedIds.length} tweaks active`
-            : 'Hardening active',
+          appliedTweakIds.length > 0 ? `${appliedTweakIds.length} tweaks active` : 'Hardening active',
       };
     }
     return mod;
@@ -503,17 +788,17 @@ export function runFullAutoOptimization(
 
   const nextState: ToolboxState = {
     ...state,
-    startupItems: startupRes.items,
-    junkCategories: junkRes.categories,
-    privacyTweaks: privacyRes.tweaks,
+    startupItems: nextStartup,
+    junkCategories: nextJunk,
+    privacyTweaks: nextTweaks,
     modules: nextModules,
-    backups: newBackups.slice(0, 20),
+    backups: newBackups.slice(0, 100),
     metrics: {
       ...state.metrics,
       cpuUsagePercent: nextCpu,
       memoryUsedGb: nextMemoryUsedGb,
       estimatedBootSeconds: nextBootSeconds,
-      totalSpaceFreedBytes: state.metrics.totalSpaceFreedBytes + junkRes.cleanedBytes,
+      totalSpaceFreedBytes: state.metrics.totalSpaceFreedBytes + junkCleanedBytes,
       memoryFreedMbSession: state.metrics.memoryFreedMbSession + memoryFreedMb,
       lastFullOptimizeAt: nowIso,
     },
@@ -522,12 +807,29 @@ export function runFullAutoOptimization(
   return {
     nextState,
     summary: {
-      junkCleanedBytes: junkRes.cleanedBytes,
-      filesRemoved: junkRes.filesRemoved,
-      startupDisabledCount: startupRes.disabledCount,
-      bootSavedSeconds: startupRes.bootSavedSeconds,
+      junkCleanedBytes,
+      filesRemoved,
+      startupDisabledCount: disabledCount,
+      bootSavedSeconds,
       memoryFreedMb,
       timestamp: nowIso,
     },
   };
+}
+
+export function runFullAutoOptimization(
+  state: ToolboxState,
+  nowIso: string
+): { nextState: ToolboxState; summary: OptimizationSummary } {
+  return runSelectedOptimizationSteps(
+    state,
+    {
+      cleanJunk: true,
+      optimizeStartup: true,
+      trimMemory: true,
+      hardenPrivacy: true,
+      flushDns: true,
+    },
+    nowIso
+  );
 }

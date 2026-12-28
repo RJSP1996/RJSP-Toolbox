@@ -6,6 +6,7 @@ import {
   Trash2,
   PackageMinus,
   Shield,
+  Wifi,
 } from 'lucide-react';
 import type { TabId } from '../core/types';
 
@@ -14,6 +15,7 @@ interface TabNavigationProps {
   onSelectTab: (tab: TabId) => void;
   activeStartupCount: number;
   reclaimableJunkLabel: string;
+  currentPingMs: number;
   installedAppsCount: number;
   appxCount: number;
 }
@@ -23,6 +25,7 @@ export const TabNavigation: React.FC<TabNavigationProps> = ({
   onSelectTab,
   activeStartupCount,
   reclaimableJunkLabel,
+  currentPingMs,
   installedAppsCount,
   appxCount,
 }) => {
@@ -45,6 +48,12 @@ export const TabNavigation: React.FC<TabNavigationProps> = ({
       label: 'Junk Cleaner',
       meta: reclaimableJunkLabel,
       icon: Trash2,
+    },
+    {
+      id: 'network',
+      label: 'Network & DNS',
+      meta: `${currentPingMs.toFixed(0)}ms`,
+      icon: Wifi,
     },
     {
       id: 'uninstaller',

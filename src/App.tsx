@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Bell, X } from 'lucide-react';
 import { createInitialToolboxState } from './core/data';
 import {
+  applyOptimizationPreset,
   autoOptimizeStartupItems,
   calculateEstimatedBootSeconds,
   calculateJunkSummary,
   calculateStartupSummary,
+  calculateSystemHealthScore,
   cleanSelectedJunk,
   formatBytes,
   optimizeRecommendedPrivacyTweaks,
@@ -16,12 +18,14 @@ import {
   rescanJunkCategories,
   restoreSafetyBackup,
   runFullAutoOptimization,
+  runSelectedOptimizationSteps,
   selectSafeJunkCategories,
   switchPowerPlan,
   toggleJunkCategory,
   togglePrivacyTweak,
   toggleStartupItem,
 } from './core/engine';
+import type { DnsProvider } from './core/network';
 import {
   computeNextTelemetrySample,
   createInitialProcesses,
@@ -44,6 +48,8 @@ import type {
   AppSettings,
   AppxPackageItem,
   BackupEntry,
+  OptimizationChecklistOptions,
+  OptimizationPresetId,
   OptimizationSummary,
   PowerPlanId,
   ScannedFileItem,
@@ -66,10 +72,13 @@ import { SystemOptimizerTab } from './components/SystemOptimizerTab';
 import { PerformanceMonitorTab } from './components/PerformanceMonitorTab';
 import { StartupManagerTab } from './components/StartupManagerTab';
 import { JunkCleanerTab } from './components/JunkCleanerTab';
+import { NetworkToolkitTab } from './components/NetworkToolkitTab';
 import { ProgramUninstallerTab } from './components/ProgramUninstallerTab';
 import { PrivacyTweaksTab } from './components/PrivacyTweaksTab';
 import { SettingsModal } from './components/SettingsModal';
 import { InstallerDownloadModal } from './components/InstallerDownloadModal';
+import { OptimizePreviewModal } from './components/OptimizePreviewModal';
+import { RollbackHistoryModal } from './components/RollbackHistoryModal';
 
 const BASE_DISK_USED_GB = 248.4;
 const BASE_DISK_TOTAL_GB = 512.0;
@@ -79,6 +88,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('optimizer');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [installerOpen, setInstallerOpen] = useState(false);
+  const [previewChecklistOpen, setPreviewChecklistOpen] = useState(false);
+  const [rollbackHistoryOpen, setRollbackHistoryOpen] = useState(false);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
   const notifiedNativeRef = useRef<Record<string, number>>({});
 
@@ -333,6 +344,8 @@ export default function App() {
     [state.junkCategories]
   );
 
+  const healthScore = useMemo(() => calculateSystemHealthScore(state), [state]);
+
   const latestTelemetry = telemetryHistory[telemetryHistory.length - 1];
 
   const thresholdAlerts: ThresholdAlert[] = useMemo(() => {
@@ -358,46 +371,145 @@ export default function App() {
     }
   }, [thresholdAlerts]);
 
-  const handleRunFullOptimize = useCallback(() => {
-    if (isOptimizing) return;
-    setIsOptimizing(true);
-    setOptimizeProgress(18);
-    setOptimizeStepLabel('Scanning temporary directories and browser caches...');
+  const executeOptimization = useCallback(
+    (checklist?: OptimizationChecklistOptions) => {
+      if (isOptimizing) return;
+      setIsOptimizing(true);
+      setOptimizeProgress(18);
+      setOptimizeStepLabel(
+        checklist ? 'Preparing selected optimization steps...' : 'Scanning temporary directories and browser caches...'
+      );
 
-    window.setTimeout(() => {
-      setOptimizeProgress(48);
-      setOptimizeStepLabel('Backing up startup keys and tuning launch delays...');
-    }, 180);
+      window.setTimeout(() => {
+        setOptimizeProgress(48);
+        setOptimizeStepLabel('Backing up registry keys and applying startup/privacy tuning...');
+      }, 180);
 
-    window.setTimeout(() => {
-      setOptimizeProgress(78);
-      setOptimizeStepLabel('Quarantining junk to Recycle Bin and trimming standby memory...');
-    }, 360);
+      window.setTimeout(() => {
+        setOptimizeProgress(78);
+        setOptimizeStepLabel('Quarantining junk to Recycle Bin and refreshing memory/DNS...');
+      }, 360);
 
-    window.setTimeout(() => {
-      if (window.rjspDesktop?.system.runFullOptimize) {
-        void window.rjspDesktop.system.runFullOptimize({
-          useRecycleBin: state.settings.quarantineToRecycleBin,
-        });
-      }
-      setState((prev) => {
-        const { nextState, summary } = runFullAutoOptimization(prev, new Date().toISOString());
-        if (window.rjspDesktop?.system.toggleStartupItem) {
-          for (const item of nextState.startupItems) {
-            const wasEnabled = prev.startupItems.find((s) => s.id === item.id)?.enabled;
-            if (wasEnabled && !item.enabled) {
-              void window.rjspDesktop.system.toggleStartupItem(item);
+      window.setTimeout(() => {
+        if (!checklist && window.rjspDesktop?.system.runFullOptimize) {
+          void window.rjspDesktop.system.runFullOptimize({
+            useRecycleBin: state.settings.quarantineToRecycleBin,
+          });
+        }
+        setState((prev) => {
+          const { nextState, summary } = checklist
+            ? runSelectedOptimizationSteps(prev, checklist, new Date().toISOString())
+            : runFullAutoOptimization(prev, new Date().toISOString());
+          if (window.rjspDesktop?.system.toggleStartupItem) {
+            for (const item of nextState.startupItems) {
+              const wasEnabled = prev.startupItems.find((s) => s.id === item.id)?.enabled;
+              if (wasEnabled && !item.enabled) {
+                void window.rjspDesktop.system.toggleStartupItem(item);
+              }
             }
           }
+          setLastOptSummary(summary);
+          return nextState;
+        });
+        setOptimizeProgress(100);
+        setOptimizeStepLabel('Complete');
+        setIsOptimizing(false);
+      }, 560);
+    },
+    [isOptimizing, state.settings.quarantineToRecycleBin]
+  );
+
+  const handleRunFullOptimize = useCallback(() => {
+    executeOptimization();
+  }, [executeOptimization]);
+
+  const handleApplyChecklistOptimize = useCallback(
+    (options: OptimizationChecklistOptions) => {
+      executeOptimization(options);
+    },
+    [executeOptimization]
+  );
+
+  const handleApplyPreset = useCallback((presetId: OptimizationPresetId) => {
+    setState((prev) => {
+      const { nextState, preset } = applyOptimizationPreset(
+        prev,
+        presetId,
+        new Date().toISOString()
+      );
+      if (window.rjspDesktop?.system.switchPowerPlan) {
+        const plan = nextState.powerPlans.find((p) => p.id === preset.powerPlanId);
+        if (plan) {
+          void window.rjspDesktop.system.switchPowerPlan({
+            planId: plan.id,
+            guid: plan.guid,
+          });
         }
-        setLastOptSummary(summary);
-        return nextState;
-      });
-      setOptimizeProgress(100);
-      setOptimizeStepLabel('Complete');
-      setIsOptimizing(false);
-    }, 560);
-  }, [isOptimizing, state.settings.quarantineToRecycleBin]);
+      }
+      return nextState;
+    });
+  }, []);
+
+  const handleSelectDnsProvider = useCallback((provider: DnsProvider) => {
+    setState((prev) => {
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-dns-${provider.id}-${ts}`,
+        timestamp: ts,
+        kind: 'network-dns',
+        title: `Switched DNS Resolver to ${provider.name}`,
+        detail:
+          provider.id === 'isp-dhcp'
+            ? 'Restored automatic DHCP DNS assignment and flushed resolver cache'
+            : `Set primary ${provider.primary} / secondary ${provider.secondary} and flushed cache`,
+        restorable: false,
+        restored: false,
+      };
+      return {
+        ...prev,
+        activeDnsProviderId: provider.id,
+        backups: [backupEntry, ...prev.backups].slice(0, 100),
+      };
+    });
+  }, []);
+
+  const handleFlushDns = useCallback(() => {
+    setState((prev) => {
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-dns-flush-${ts}`,
+        timestamp: ts,
+        kind: 'network-dns',
+        title: 'Flushed Windows DNS Resolver Cache',
+        detail: 'Cleared stale DNS entries (ipconfig /flushdns) across active adapters',
+        restorable: false,
+        restored: false,
+      };
+      return {
+        ...prev,
+        backups: [backupEntry, ...prev.backups].slice(0, 100),
+      };
+    });
+  }, []);
+
+  const handleResetNetworkStack = useCallback(() => {
+    setState((prev) => {
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-net-reset-${ts}`,
+        timestamp: ts,
+        kind: 'network-dns',
+        title: 'Reset Winsock & TCP/IP Stack',
+        detail: 'Executed netsh winsock reset and TCP/IP catalog refresh',
+        restorable: false,
+        restored: false,
+      };
+      return {
+        ...prev,
+        backups: [backupEntry, ...prev.backups].slice(0, 100),
+      };
+    });
+  }, []);
 
   const handleTrimMemory = useCallback(() => {
     if (window.rjspDesktop?.system.trimMemory) {
@@ -1173,6 +1285,8 @@ export default function App() {
         <TitleBar
           isMaximized={isMaximized}
           showInstallerButton={!isNativeElectron()}
+          healthScore={healthScore}
+          onNavigateTab={setActiveTab}
           onMinimize={handleMinimize}
           onToggleMaximize={handleToggleMaximize}
           onClose={handleClose}
@@ -1185,6 +1299,7 @@ export default function App() {
           onSelectTab={setActiveTab}
           activeStartupCount={startupSummary.active}
           reclaimableJunkLabel={formatBytes(junkSummary.totalBytes)}
+          currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
           installedAppsCount={state.programs.length}
           appxCount={state.appxPackages.length}
         />
@@ -1251,7 +1366,11 @@ export default function App() {
                 progressPercent={optimizeProgress}
                 activeStepLabel={optimizeStepLabel}
                 lastSummary={lastOptSummary}
+                activePresetId={state.activePresetId}
                 onRunFullOptimize={handleRunFullOptimize}
+                onOpenPreviewChecklist={() => setPreviewChecklistOpen(true)}
+                onApplyPreset={handleApplyPreset}
+                onOpenRollbackHistory={() => setRollbackHistoryOpen(true)}
                 onRestoreBackup={handleRestoreBackup}
                 onExportAuditReport={handleExportAuditReport}
                 onNavigateTab={setActiveTab}
@@ -1288,6 +1407,9 @@ export default function App() {
               <JunkCleanerTab
                 categories={state.junkCategories}
                 scannedFiles={state.scannedFiles}
+                programs={state.programs}
+                totalDiskGb={BASE_DISK_TOTAL_GB}
+                usedDiskGb={currentDiskUsedGb}
                 scanFolders={state.settings.duplicateScanFolders}
                 totalSpaceFreedBytes={state.metrics.totalSpaceFreedBytes}
                 quarantineToRecycleBin={state.settings.quarantineToRecycleBin}
@@ -1299,6 +1421,20 @@ export default function App() {
                 onScanLargeAndDuplicates={handleScanLargeAndDuplicates}
                 onQuarantineScannedFile={handleQuarantineScannedFile}
                 onQuarantineAllDuplicates={handleQuarantineAllDuplicates}
+                onNavigateTab={setActiveTab}
+              />
+            )}
+
+            {activeTab === 'network' && (
+              <NetworkToolkitTab
+                activeDnsProviderId={state.activeDnsProviderId ?? 'cloudflare'}
+                currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
+                netDownMbps={latestTelemetry?.netDownMbps}
+                netUpMbps={latestTelemetry?.netUpMbps}
+                adapterName={latestTelemetry?.netAdapterName}
+                onSelectDnsProvider={handleSelectDnsProvider}
+                onFlushDns={handleFlushDns}
+                onResetNetworkStack={handleResetNetworkStack}
               />
             )}
 
@@ -1338,6 +1474,22 @@ export default function App() {
       <InstallerDownloadModal
         open={installerOpen}
         onClose={() => setInstallerOpen(false)}
+      />
+
+      <OptimizePreviewModal
+        open={previewChecklistOpen}
+        state={state}
+        settings={state.settings}
+        onApplySelected={handleApplyChecklistOptimize}
+        onClose={() => setPreviewChecklistOpen(false)}
+      />
+
+      <RollbackHistoryModal
+        open={rollbackHistoryOpen}
+        backups={state.backups}
+        onRestoreBackup={handleRestoreBackup}
+        onExportAuditReport={handleExportAuditReport}
+        onClose={() => setRollbackHistoryOpen(false)}
       />
     </div>
   );

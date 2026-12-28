@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialToolboxState } from './data';
 import {
+  applyOptimizationPreset,
   autoOptimizeStartupItems,
+  calculateSystemHealthScore,
   cleanSelectedJunk,
   formatBytes,
   optimizeRecommendedPrivacyTweaks,
@@ -14,10 +16,12 @@ import {
   rescanJunkCategories,
   restoreSafetyBackup,
   runFullAutoOptimization,
+  runSelectedOptimizationSteps,
   serializeSettingsProfile,
   switchPowerPlan,
   togglePrivacyTweak,
 } from './engine';
+import { buildWindowsDnsScript, computePingSummary, DNS_PROVIDERS } from './network';
 import { buildAuditReportData, formatAuditReportText } from './report';
 import { APP_VERSION } from './version';
 import {
@@ -199,4 +203,64 @@ test('runFullAutoOptimization + buildAuditReportData generate complete benchmark
   assert.ok(report.benchmarkComparison.bootSavedSeconds > 0);
   assert.ok(text.includes(`RJSP Toolbox v${APP_VERSION}`));
   assert.ok(text.includes('ROLLBACK & AUDIT TRAIL'));
+});
+
+test('calculateSystemHealthScore improves cleanly after optimization', () => {
+  const initial = createInitialToolboxState();
+  const before = calculateSystemHealthScore(initial);
+  const { nextState } = runFullAutoOptimization(initial, '2026-12-28T07:00:00.000Z');
+  const after = calculateSystemHealthScore(nextState);
+  assert.ok(before.score >= 10 && before.score < 100);
+  assert.ok(after.score > before.score);
+  assert.equal(before.factors.length, 5);
+});
+
+test('applyOptimizationPreset applies Gaming Boost and rolls back cleanly', () => {
+  const initial = createInitialToolboxState();
+  const res = applyOptimizationPreset(initial, 'gaming-boost', '2026-12-28T07:10:00.000Z');
+  assert.equal(res.nextState.activePresetId, 'gaming-boost');
+  assert.equal(
+    res.nextState.powerPlans.find((p) => p.id === 'ultimate-performance')?.active,
+    true
+  );
+  const presetBackup = res.nextState.backups[0];
+  assert.equal(presetBackup.kind, 'preset-profile');
+  assert.equal(presetBackup.restorable, true);
+
+  const rolledBack = restoreSafetyBackup(res.nextState, presetBackup.id);
+  assert.equal(rolledBack.activePresetId, null);
+  assert.equal(rolledBack.backups.find((b) => b.id === presetBackup.id)?.restored, true);
+});
+
+test('runSelectedOptimizationSteps honors preview checklist toggles', () => {
+  const initial = createInitialToolboxState();
+  const { nextState, summary } = runSelectedOptimizationSteps(
+    initial,
+    {
+      cleanJunk: false,
+      optimizeStartup: true,
+      trimMemory: false,
+      hardenPrivacy: false,
+      flushDns: true,
+    },
+    '2026-12-28T07:20:00.000Z'
+  );
+  assert.equal(summary.junkCleanedBytes, 0);
+  assert.equal(summary.memoryFreedMb, 0);
+  assert.ok(summary.startupDisabledCount > 0);
+  assert.ok(nextState.backups.some((b) => b.kind === 'network-dns'));
+  assert.ok(nextState.backups.some((b) => b.kind === 'startup-backup'));
+});
+
+test('network helpers compute ping summary and generate PowerShell DNS script', () => {
+  const ping = computePingSummary('cf', 'Cloudflare', '1.1.1.1', [10, 12, 11, 13]);
+  assert.equal(ping.minMs, 10);
+  assert.equal(ping.maxMs, 13);
+  assert.equal(ping.avgMs, 11.5);
+  assert.ok(ping.jitterMs > 0);
+
+  const cf = DNS_PROVIDERS.find((p) => p.id === 'cloudflare')!;
+  const script = buildWindowsDnsScript(cf);
+  assert.ok(script.includes('1.1.1.1'));
+  assert.ok(script.includes('ipconfig /flushdns'));
 });

@@ -11,11 +11,15 @@ import {
   HardDrive,
 } from 'lucide-react';
 import { calculateJunkSummary, formatBytes } from '../core/engine';
-import type { JunkCategory, ScannedFileItem } from '../core/types';
+import type { InstalledProgram, JunkCategory, ScannedFileItem, TabId } from '../core/types';
+import { DiskUsageBreakdown } from './DiskUsageBreakdown';
 
 interface JunkCleanerTabProps {
   categories: JunkCategory[];
   scannedFiles: ScannedFileItem[];
+  programs: InstalledProgram[];
+  totalDiskGb: number;
+  usedDiskGb: number;
   scanFolders: string[];
   totalSpaceFreedBytes: number;
   quarantineToRecycleBin: boolean;
@@ -27,6 +31,7 @@ interface JunkCleanerTabProps {
   onScanLargeAndDuplicates: () => void;
   onQuarantineScannedFile: (fileId: string) => ScannedFileItem | null;
   onQuarantineAllDuplicates: () => { removedCount: number; freedBytes: number };
+  onNavigateTab: (tab: TabId) => void;
 }
 
 const AVAILABLE_SCAN_FOLDERS = [
@@ -39,6 +44,9 @@ const AVAILABLE_SCAN_FOLDERS = [
 export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
   categories,
   scannedFiles,
+  programs,
+  totalDiskGb,
+  usedDiskGb,
   scanFolders,
   totalSpaceFreedBytes,
   quarantineToRecycleBin,
@@ -50,6 +58,7 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
   onScanLargeAndDuplicates,
   onQuarantineScannedFile,
   onQuarantineAllDuplicates,
+  onNavigateTab,
 }) => {
   const [isScanning, setIsScanning] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
@@ -205,8 +214,24 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
         </div>
       )}
 
+      {/* Interactive Visual Disk Space Map */}
+      <DiskUsageBreakdown
+        totalDiskGb={totalDiskGb}
+        usedDiskGb={usedDiskGb}
+        junkCategories={categories}
+        scannedFiles={scannedFiles}
+        programs={programs}
+        onNavigateTab={(tab) => onNavigateTab(tab)}
+        onFocusJunkSection={() => {
+          document.getElementById('junk-categories-list')?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        }}
+      />
+
       {/* Selection Helpers */}
-      <div className="flex items-center justify-between text-xs text-[#9BA1AE]">
+      <div id="junk-categories-list" className="flex items-center justify-between text-xs text-[#9BA1AE]">
         <span>Safe automated targets are pre-selected by default.</span>
         <button
           type="button"
