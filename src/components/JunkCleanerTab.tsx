@@ -6,32 +6,65 @@ import {
   Loader2,
   CheckSquare,
   Square,
+  FolderSearch,
+  Copy,
+  HardDrive,
 } from 'lucide-react';
 import { calculateJunkSummary, formatBytes } from '../core/engine';
-import type { JunkCategory } from '../core/types';
+import type { JunkCategory, ScannedFileItem } from '../core/types';
 
 interface JunkCleanerTabProps {
   categories: JunkCategory[];
+  scannedFiles: ScannedFileItem[];
+  scanFolders: string[];
   totalSpaceFreedBytes: number;
+  quarantineToRecycleBin: boolean;
   onToggleCategory: (id: string) => void;
   onSelectSafeDefaults: () => void;
   onCleanSelected: () => { cleanedBytes: number; filesRemoved: number };
   onRescan: () => void;
+  onToggleScanFolder: (folder: string) => void;
+  onScanLargeAndDuplicates: () => void;
+  onQuarantineScannedFile: (fileId: string) => ScannedFileItem | null;
+  onQuarantineAllDuplicates: () => { removedCount: number; freedBytes: number };
 }
+
+const AVAILABLE_SCAN_FOLDERS = [
+  '%USERPROFILE%\\Downloads',
+  '%USERPROFILE%\\Desktop',
+  '%USERPROFILE%\\Documents',
+  '%USERPROFILE%\\Videos',
+];
 
 export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
   categories,
+  scannedFiles,
+  scanFolders,
   totalSpaceFreedBytes,
+  quarantineToRecycleBin,
   onToggleCategory,
   onSelectSafeDefaults,
   onCleanSelected,
   onRescan,
+  onToggleScanFolder,
+  onScanLargeAndDuplicates,
+  onQuarantineScannedFile,
+  onQuarantineAllDuplicates,
 }) => {
   const [isScanning, setIsScanning] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
+  const [isDeepScanning, setIsDeepScanning] = useState(false);
   const [cleanResultBanner, setCleanResultBanner] = useState<string | null>(null);
 
   const summary = useMemo(() => calculateJunkSummary(categories), [categories]);
+  const duplicateFiles = useMemo(
+    () => scannedFiles.filter((f) => f.kind === 'duplicate'),
+    [scannedFiles]
+  );
+  const duplicateBytes = useMemo(
+    () => duplicateFiles.reduce((sum, f) => sum + f.sizeBytes, 0),
+    [duplicateFiles]
+  );
 
   const handleAutoScan = () => {
     setIsScanning(true);
@@ -50,10 +83,41 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
       setIsCleaning(false);
       if (res.cleanedBytes > 0) {
         setCleanResultBanner(
-          `Automated cleanup removed ${res.filesRemoved.toLocaleString()} temporary files and freed ${formatBytes(res.cleanedBytes)}.`
+          quarantineToRecycleBin
+            ? `Silently quarantined ${res.filesRemoved.toLocaleString()} files (${formatBytes(res.cleanedBytes)}) to the Recycle Bin.`
+            : `Silently removed ${res.filesRemoved.toLocaleString()} temporary files and freed ${formatBytes(res.cleanedBytes)}.`
         );
       }
     }, 320);
+  };
+
+  const handleDeepScan = () => {
+    setIsDeepScanning(true);
+    window.setTimeout(() => {
+      onScanLargeAndDuplicates();
+      setIsDeepScanning(false);
+      setCleanResultBanner(
+        `Scanned ${scanFolders.length} folder(s) for SHA-256 duplicates and oversized files.`
+      );
+    }, 280);
+  };
+
+  const handleQuarantineFile = (fileId: string) => {
+    const res = onQuarantineScannedFile(fileId);
+    if (res) {
+      setCleanResultBanner(
+        `Quarantined ${res.name} (${formatBytes(res.sizeBytes)}) to Recycle Bin.`
+      );
+    }
+  };
+
+  const handleQuarantineDuplicates = () => {
+    const res = onQuarantineAllDuplicates();
+    if (res.removedCount > 0) {
+      setCleanResultBanner(
+        `Quarantined ${res.removedCount} duplicate file(s) (${formatBytes(res.freedBytes)}) cleanly.`
+      );
+    }
   };
 
   return (
@@ -61,7 +125,7 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
       id="panel-junk"
       role="tabpanel"
       aria-labelledby="tab-junk"
-      className="space-y-5"
+      className="space-y-6"
     >
       {/* Top Junk Summary & Primary Action */}
       <section className="flex flex-col gap-4 rounded-xl border border-[#2E3138] bg-[#202227] p-5 lg:flex-row lg:items-center lg:justify-between">
@@ -77,11 +141,17 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              Total scanned: <strong className="font-mono text-[#D1D5DB]">{formatBytes(summary.totalBytes)}</strong>
+              Mode:{' '}
+              <strong className="text-[#34D399]">
+                {quarantineToRecycleBin ? 'Recycle Bin Quarantine' : 'Permanent Delete'}
+              </strong>
             </span>
             <span aria-hidden="true">·</span>
             <span>
-              Session freed: <strong className="font-mono text-[#34D399]">{formatBytes(totalSpaceFreedBytes)}</strong>
+              Session freed:{' '}
+              <strong className="font-mono text-[#34D399]">
+                {formatBytes(totalSpaceFreedBytes)}
+              </strong>
             </span>
           </div>
         </div>
@@ -111,7 +181,7 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
             ) : (
               <Trash2 className="h-4 w-4" aria-hidden="true" />
             )}
-            <span>{isCleaning ? 'Cleaning...' : 'Clean Selected Junk'}</span>
+            <span>{isCleaning ? 'Quarantining...' : 'Clean Selected Junk'}</span>
           </button>
         </div>
       </section>
@@ -210,6 +280,134 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
           );
         })}
       </div>
+
+      {/* Multi-Folder Large & Duplicate File Scanner */}
+      <section
+        aria-label="Multi-folder large and duplicate file scanner"
+        className="space-y-3"
+      >
+        <div className="flex flex-col gap-3 rounded-xl border border-[#2E3138] bg-[#202227] p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F4F6]">
+              <FolderSearch className="h-4 w-4 text-[var(--accent-text)]" aria-hidden="true" />
+              <span>Multi-Folder Large & Duplicate File Scanner</span>
+            </div>
+            <p className="mt-0.5 text-xs text-[#9BA1AE]">
+              SHA-256 exact duplicate detection and large file discovery across user folders.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDeepScan}
+              disabled={isDeepScanning || scanFolders.length === 0}
+              className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isDeepScanning ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{isDeepScanning ? 'Hashing...' : 'Scan Large & Duplicate Files'}</span>
+            </button>
+
+            {duplicateFiles.length > 0 && (
+              <button
+                type="button"
+                onClick={handleQuarantineDuplicates}
+                className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md bg-[var(--accent-primary)] px-3 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  Quarantine Duplicates ({formatBytes(duplicateBytes)})
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Folder Scope Buttons */}
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="text-[#888E9B]">Target folders:</span>
+          {AVAILABLE_SCAN_FOLDERS.map((folder) => {
+            const active = scanFolders.includes(folder);
+            const shortLabel = folder.replace('%USERPROFILE%\\', '');
+            return (
+              <button
+                key={folder}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onToggleScanFolder(folder)}
+                className={`btn-press rounded-md border px-2.5 py-1 text-xs font-medium ${
+                  active
+                    ? 'border-[var(--accent-primary)] bg-[#252A34] text-[#F3F4F6]'
+                    : 'border-[#2E3138] bg-[#1C1E22] text-[#888E9B] hover:text-[#D1D5DB]'
+                }`}
+              >
+                {shortLabel}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Results Table */}
+        <div className="divide-y divide-[#262930] overflow-hidden rounded-xl border border-[#2E3138] bg-[#1C1E22]">
+          {scannedFiles.length === 0 ? (
+            <div className="px-5 py-6 text-center text-xs text-[#888E9B]">
+              No duplicate or oversized files remaining in the selected folders.
+            </div>
+          ) : (
+            scannedFiles.map((file) => (
+              <div
+                key={file.id}
+                className="flex flex-col gap-3 px-4 py-3 hover:bg-[#22252B] sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#F3F4F6]">
+                    {file.kind === 'duplicate' ? (
+                      <Copy className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+                    ) : (
+                      <HardDrive
+                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span>{file.name}</span>
+                    <span
+                      className={`text-[11px] font-normal ${
+                        file.kind === 'duplicate' ? 'text-[#FBBF24]' : 'text-[#9BA1AE]'
+                      }`}
+                    >
+                      ·{' '}
+                      {file.kind === 'duplicate'
+                        ? `Exact duplicate (${file.duplicateCount ?? 2} copies · ${file.hashGroup})`
+                        : 'Large file (>100 MB)'}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[11px] text-[#6E7480] truncate">
+                    {file.fullPath} · Modified {file.modifiedDate}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 sm:justify-end shrink-0">
+                  <span className="font-mono text-xs font-semibold tabular-nums text-[#F3F4F6]">
+                    {formatBytes(file.sizeBytes)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleQuarantineFile(file.id)}
+                    aria-label={`Quarantine ${file.name}`}
+                    className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] whitespace-nowrap"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-[#FCA5A5]" aria-hidden="true" />
+                    <span>Quarantine</span>
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
     </div>
   );
 };

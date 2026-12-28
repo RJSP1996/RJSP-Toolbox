@@ -1,48 +1,45 @@
 appId: com.rjsp.toolbox
 productName: RJSP Toolbox
-copyright: Copyright © 2026 RJSP
-artifactName: RJSP-Toolbox-Setup-${version}.${ext}
-
+copyright: Copyright © 2026 RJSP Software
 directories:
-  buildResources: build
   output: release
-
+  buildResources: build
 files:
-  - dist/**/*
-  - dist-electron/**/*
-  - package.json
-
+  - from: dist
+    to: dist
+  - from: dist-electron
+    to: dist-electron
+  - from: package.json
+    to: package.json
+  - "!node_modules/**/*"
+  - "!release/**/*"
+  - "!src/**/*"
+  - "!public/**/*"
 extraResources:
   - from: build/icon.ico
     to: icon.ico
   - from: build/icon.png
     to: icon.png
-
-asar: true
-compression: maximum
-
+npmRebuild: false
+nodeGypRebuild: false
+buildDependenciesFromSource: false
 win:
   target:
     - target: nsis
       arch:
         - x64
   icon: build/icon.ico
-  requestedExecutionLevel: asInvoker
-  publisherName: RJSP
-
+  artifactName: RJSP-Toolbox-Setup-${version}.${ext}
+  requestedExecutionLevel: highestAvailable
 nsis:
   oneClick: false
   perMachine: false
-  allowElevation: true
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: RJSP Toolbox
-  menuCategory: System Utilities
   installerIcon: build/icon.ico
   uninstallerIcon: build/icon.ico
   installerHeaderIcon: build/icon.ico
-  uninstallDisplayName: RJSP Toolbox
-  deleteAppDataOnUninstall: false
-  runAfterFinish: true
   include: build/installer.nsh
+  deleteAppDataOnUninstall: false

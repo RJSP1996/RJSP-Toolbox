@@ -1,0 +1,44 @@
+"use strict";
+
+// electron/preload.ts
+var import_electron = require("electron");
+var api = {
+  isNativeDesktop: true,
+  platform: process.platform,
+  windowControls: {
+    minimize: () => import_electron.ipcRenderer.invoke("window:minimize"),
+    toggleMaximize: () => import_electron.ipcRenderer.invoke("window:toggle-maximize"),
+    close: () => import_electron.ipcRenderer.invoke("window:close"),
+    isMaximized: () => import_electron.ipcRenderer.invoke("window:is-maximized"),
+    onMaximizeChange: (cb) => {
+      const listener = (_ev, maximized) => cb(maximized);
+      import_electron.ipcRenderer.on("window:maximize-changed", listener);
+      return () => import_electron.ipcRenderer.removeListener("window:maximize-changed", listener);
+    }
+  },
+  system: {
+    getInitialState: () => import_electron.ipcRenderer.invoke("sys:initial-state"),
+    getLiveTelemetry: () => import_electron.ipcRenderer.invoke("sys:live-telemetry"),
+    syncTraySchedule: (opts) => import_electron.ipcRenderer.invoke("sys:sync-tray-schedule", opts),
+    onScheduledCleanup: (cb) => {
+      const listener = (_ev, ts) => cb(ts);
+      import_electron.ipcRenderer.on("sys:scheduled-cleanup-done", listener);
+      return () => import_electron.ipcRenderer.removeListener("sys:scheduled-cleanup-done", listener);
+    },
+    runFullOptimize: (opts) => import_electron.ipcRenderer.invoke("sys:run-full-optimize", opts),
+    trimMemory: () => import_electron.ipcRenderer.invoke("sys:trim-memory"),
+    killProcess: (pid) => import_electron.ipcRenderer.invoke("sys:kill-process", pid),
+    setProcessPriority: (opts) => import_electron.ipcRenderer.invoke("sys:set-process-priority", opts),
+    toggleStartupItem: (item) => import_electron.ipcRenderer.invoke("sys:toggle-startup", item),
+    cleanJunkCategories: (opts) => import_electron.ipcRenderer.invoke("sys:clean-junk", opts),
+    rescanJunk: () => import_electron.ipcRenderer.invoke("sys:rescan-junk"),
+    scanLargeAndDuplicates: (folders) => import_electron.ipcRenderer.invoke("sys:scan-large-duplicates", folders),
+    quarantineFilePaths: (opts) => import_electron.ipcRenderer.invoke("sys:quarantine-paths", opts),
+    switchPowerPlan: (opts) => import_electron.ipcRenderer.invoke("sys:switch-power-plan", opts),
+    applyPrivacyTweak: (opts) => import_electron.ipcRenderer.invoke("sys:apply-privacy-tweak", opts),
+    removeAppxPackage: (packageFullName) => import_electron.ipcRenderer.invoke("sys:remove-appx", packageFullName),
+    uninstallProgram: (opts) => import_electron.ipcRenderer.invoke("sys:uninstall-program", opts),
+    showToastNotification: (opts) => import_electron.ipcRenderer.invoke("sys:toast", opts)
+  }
+};
+import_electron.contextBridge.exposeInMainWorld("rjspDesktop", api);

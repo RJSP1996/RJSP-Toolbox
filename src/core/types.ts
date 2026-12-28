@@ -1,8 +1,56 @@
-export type TabId = 'optimizer' | 'monitor' | 'startup' | 'junk' | 'uninstaller';
+export type TabId = 'optimizer' | 'monitor' | 'startup' | 'junk' | 'uninstaller' | 'privacy';
 
 export type AccentTheme = 'blue' | 'emerald' | 'amber' | 'indigo';
 
+export type ScheduledCleanupCadence = 'off' | '6h' | 'daily';
+
 export type StartupImpact = 'high' | 'medium' | 'low';
+
+export type PowerPlanId =
+  | 'balanced'
+  | 'high-performance'
+  | 'ultimate-performance'
+  | 'power-saver';
+
+export interface PowerPlanOption {
+  id: PowerPlanId;
+  guid: string;
+  name: string;
+  description: string;
+  active: boolean;
+}
+
+export interface PrivacyTweak {
+  id: string;
+  name: string;
+  category: 'Privacy' | 'Telemetry' | 'Services' | 'Gaming';
+  description: string;
+  registryOrService: string;
+  recommended: boolean;
+  enabled: boolean;
+}
+
+export interface AppxPackageItem {
+  id: string;
+  name: string;
+  publisher: string;
+  packageFullName: string;
+  version: string;
+  sizeBytes: number;
+  safeToRemove: boolean;
+}
+
+export interface ScannedFileItem {
+  id: string;
+  name: string;
+  fullPath: string;
+  directory: string;
+  sizeBytes: number;
+  kind: 'duplicate' | 'large';
+  hashGroup?: string;
+  duplicateCount?: number;
+  modifiedDate: string;
+}
 
 export interface StartupItem {
   id: string;
@@ -14,6 +62,9 @@ export interface StartupItem {
   bootDelayMs: number;
   enabled: boolean;
   essential: boolean;
+  registryHive?: string;
+  registryPath?: string;
+  valueName?: string;
 }
 
 export interface JunkCategory {
@@ -25,15 +76,12 @@ export interface JunkCategory {
   fileCount: number;
   selected: boolean;
   safeAutoClean: boolean;
-  cleaned: boolean;
 }
 
-export type LeftoverType = 'folder' | 'registry' | 'cache';
-
-export interface LeftoverEntry {
+export interface ProgramLeftover {
   id: string;
-  type: LeftoverType;
   path: string;
+  type: 'folder' | 'registry' | 'file';
   sizeBytes: number;
 }
 
@@ -42,48 +90,57 @@ export interface InstalledProgram {
   name: string;
   publisher: string;
   version: string;
+  sizeBytes: number;
   installDate: string;
-  installSizeBytes: number;
-  installPath: string;
-  leftovers: LeftoverEntry[];
+  uninstallString?: string;
+  leftovers: ProgramLeftover[];
 }
 
 export interface OptimizationModule {
   id: string;
   title: string;
   description: string;
+  status: 'pending' | 'optimized';
   estimatedGain: string;
-  status: 'pending' | 'running' | 'optimized';
   lastResult?: string;
 }
 
 export interface SystemMetrics {
   cpuUsagePercent: number;
-  memoryUsedGb: number;
   memoryTotalGb: number;
-  memoryFreedMbSession: number;
+  memoryUsedGb: number;
   estimatedBootSeconds: number;
   totalSpaceFreedBytes: number;
   uninstalledAppsCount: number;
   purgedLeftoversCount: number;
+  memoryFreedMbSession: number;
   lastFullOptimizeAt: string | null;
 }
 
-export interface AppSettings {
-  accent: AccentTheme;
-  autoScanOnLaunch: boolean;
-  deepLeftoverPurge: boolean;
-  preserveBrowserSessions: boolean;
-  rememberWindowBounds: boolean;
+export interface OptimizationBaseline {
+  bootSeconds: number;
+  memoryUsedGb: number;
+  reclaimableJunkBytes: number;
+  pingMs: number;
 }
 
-export interface ToolboxState {
-  metrics: SystemMetrics;
-  modules: OptimizationModule[];
-  startupItems: StartupItem[];
-  junkCategories: JunkCategory[];
-  programs: InstalledProgram[];
-  settings: AppSettings;
+export interface BackupEntry {
+  id: string;
+  timestamp: string;
+  kind:
+    | 'startup-backup'
+    | 'registry-backup'
+    | 'restore-point'
+    | 'recycle-quarantine'
+    | 'privacy-tweak-backup'
+    | 'appx-remove'
+    | 'power-plan';
+  title: string;
+  detail: string;
+  targetIds?: string[];
+  backupPath?: string;
+  restorable: boolean;
+  restored: boolean;
 }
 
 export interface OptimizationSummary {
@@ -92,10 +149,45 @@ export interface OptimizationSummary {
   startupDisabledCount: number;
   bootSavedSeconds: number;
   memoryFreedMb: number;
+  timestamp: string;
 }
 
 export interface UninstallResult {
   programName: string;
   reclaimedBytes: number;
   purgedLeftovers: number;
+  restorePointCreated: boolean;
+  registryBackupCreated: boolean;
+}
+
+export interface AppSettings {
+  accent: AccentTheme;
+  createRestorePointOnUninstall: boolean;
+  backupRegistryOnChange: boolean;
+  quarantineToRecycleBin: boolean;
+  toastAlertsEnabled: boolean;
+  minimizeToTray: boolean;
+  launchAtStartupMinimized: boolean;
+  preserveBrowserSessions: boolean;
+  deepLeftoverPurge: boolean;
+  ramAlertThresholdPercent: number;
+  junkAlertThresholdGb: number;
+  tempAlertThresholdC: number;
+  scheduledCleanup: ScheduledCleanupCadence;
+  duplicateScanFolders: string[];
+}
+
+export interface ToolboxState {
+  metrics: SystemMetrics;
+  baseline: OptimizationBaseline;
+  modules: OptimizationModule[];
+  startupItems: StartupItem[];
+  junkCategories: JunkCategory[];
+  scannedFiles: ScannedFileItem[];
+  programs: InstalledProgram[];
+  powerPlans: PowerPlanOption[];
+  privacyTweaks: PrivacyTweak[];
+  appxPackages: AppxPackageItem[];
+  backups: BackupEntry[];
+  settings: AppSettings;
 }

@@ -1,101 +1,59 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
-@layer base {
-  :root {
-    --font-sans: "Plus Jakarta Sans", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
-    --font-mono: "JetBrains Mono", "Cascadia Code", "Consolas", ui-monospace, monospace;
-    --accent-primary: #3b82f6;
-    --accent-hover: #2563eb;
-    --accent-soft: rgba(59, 130, 246, 0.14);
-    --accent-border: rgba(59, 130, 246, 0.35);
-    --accent-text: #60a5fa;
-  }
-
-  [data-accent="emerald"] {
-    --accent-primary: #10b981;
-    --accent-hover: #059669;
-    --accent-soft: rgba(16, 185, 129, 0.14);
-    --accent-border: rgba(16, 185, 129, 0.35);
-    --accent-text: #34d399;
-  }
-
-  [data-accent="amber"] {
-    --accent-primary: #f59e0b;
-    --accent-hover: #d97706;
-    --accent-soft: rgba(245, 158, 11, 0.14);
-    --accent-border: rgba(245, 158, 11, 0.35);
-    --accent-text: #fbbf24;
-  }
-
-  [data-accent="indigo"] {
-    --accent-primary: #6366f1;
-    --accent-hover: #4f46e5;
-    --accent-soft: rgba(99, 102, 241, 0.14);
-    --accent-border: rgba(99, 102, 241, 0.35);
-    --accent-text: #818cf8;
-  }
-
-  html,
-  body,
-  #root {
-    height: 100%;
-    font-family: var(--font-sans);
-    background-color: #16171a;
-    color: #f3f4f6;
-    letter-spacing: 0.005em;
-  }
-
-  button,
-  [role="tab"],
-  [role="switch"] {
-    cursor: pointer;
-  }
+:root,
+[data-accent='blue'] {
+  --accent-primary: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-text: #60a5fa;
+  --accent-soft: rgba(59, 130, 246, 0.16);
 }
 
-.font-mono {
-  font-family: var(--font-mono);
+[data-accent='emerald'] {
+  --accent-primary: #10b981;
+  --accent-hover: #059669;
+  --accent-text: #34d399;
+  --accent-soft: rgba(16, 185, 129, 0.16);
 }
 
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
+[data-accent='amber'] {
+  --accent-primary: #f59e0b;
+  --accent-hover: #d97706;
+  --accent-text: #fbbf24;
+  --accent-soft: rgba(245, 158, 11, 0.16);
 }
 
-/* Native desktop window titlebar drag region */
-.app-drag-region {
+[data-accent='indigo'] {
+  --accent-primary: #6366f1;
+  --accent-hover: #4f46e5;
+  --accent-text: #818cf8;
+  --accent-soft: rgba(99, 102, 241, 0.16);
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #121316;
+  color: #f3f4f6;
+  font-family: 'Plus Jakarta Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  overflow: hidden;
+}
+
+.app-drag {
   -webkit-app-region: drag;
+  user-select: none;
 }
 
 .app-no-drag {
   -webkit-app-region: no-drag;
 }
 
-/* Crisp GPU-friendly dark scrollbar */
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-
-::-webkit-scrollbar-track {
-  background: #1a1b1f;
-}
-
-::-webkit-scrollbar-thumb {
-  background: #32353d;
-  border-radius: 4px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: #434752;
-}
-
-/* Lightweight GPU-accelerated press & hover utilities */
 .btn-press {
   transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
-    background-color 150ms ease,
-    border-color 150ms ease,
-    color 150ms ease,
-    opacity 150ms ease;
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
 }
 
 .btn-press:hover:not(:disabled) {
@@ -103,13 +61,24 @@
 }
 
 .btn-press:active:not(:disabled) {
-  transform: scale(0.975);
+  transform: scale(0.97);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .btn-press,
-  * {
-    transition-duration: 0.01ms !important;
-    animation-duration: 0.01ms !important;
+  .btn-press {
+    transition: none;
+  }
+  .btn-press:hover:not(:disabled),
+  .btn-press:active:not(:disabled) {
+    transform: none;
   }
 }

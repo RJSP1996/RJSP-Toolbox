@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bell, X } from 'lucide-react';
 import { createInitialToolboxState } from './core/data';
 import {
   autoOptimizeStartupItems,
@@ -7,27 +8,52 @@ import {
   calculateStartupSummary,
   cleanSelectedJunk,
   formatBytes,
+  optimizeRecommendedPrivacyTweaks,
+  quarantineDuplicateScannedFiles,
+  quarantineScannedFile,
+  removeAppxPackageEntry,
   removeProgramAndLeftovers,
   rescanJunkCategories,
+  restoreSafetyBackup,
   runFullAutoOptimization,
   selectSafeJunkCategories,
+  switchPowerPlan,
   toggleJunkCategory,
+  togglePrivacyTweak,
   toggleStartupItem,
 } from './core/engine';
 import {
   computeNextTelemetrySample,
+  createInitialProcesses,
   createInitialTelemetryHistory,
+  evaluateThresholdAlerts,
+  setProcessPriorityEntry,
+  stepProcessesSample,
+  terminateProcessEntry,
+  type ProcessEntry,
+  type ProcessPriorityClass,
   type TelemetrySample,
+  type ThresholdAlert,
 } from './core/telemetry';
+import {
+  buildAuditReportData,
+  formatAuditReportText,
+  triggerTextFileDownload,
+} from './core/report';
 import type {
   AppSettings,
+  AppxPackageItem,
+  BackupEntry,
   OptimizationSummary,
+  PowerPlanId,
+  ScannedFileItem,
   TabId,
   ToolboxState,
   UninstallResult,
 } from './core/types';
 import {
   closeAppWindow,
+  extractSelectedJunkPaths,
   isNativeElectron,
   loadPersistedState,
   minimizeAppWindow,
@@ -41,7 +67,9 @@ import { PerformanceMonitorTab } from './components/PerformanceMonitorTab';
 import { StartupManagerTab } from './components/StartupManagerTab';
 import { JunkCleanerTab } from './components/JunkCleanerTab';
 import { ProgramUninstallerTab } from './components/ProgramUninstallerTab';
+import { PrivacyTweaksTab } from './components/PrivacyTweaksTab';
 import { SettingsModal } from './components/SettingsModal';
+import { InstallerDownloadModal } from './components/InstallerDownloadModal';
 
 const BASE_DISK_USED_GB = 248.4;
 const BASE_DISK_TOTAL_GB = 512.0;
@@ -50,10 +78,14 @@ export default function App() {
   const [state, setState] = useState<ToolboxState>(() => loadPersistedState());
   const [activeTab, setActiveTab] = useState<TabId>('optimizer');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [installerOpen, setInstallerOpen] = useState(false);
+  const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
+  const notifiedNativeRef = useRef<Record<string, number>>({});
 
   // Window state (synced with Electron IPC when running natively)
   const [isMaximized, setIsMaximized] = useState<boolean>(() => isNativeElectron());
   const [isMinimizedWeb, setIsMinimizedWeb] = useState(false);
+  const [isTrayWeb, setIsTrayWeb] = useState(false);
   const [isClosedWeb, setIsClosedWeb] = useState(false);
 
   // Automated optimizer pipeline state
@@ -62,9 +94,10 @@ export default function App() {
   const [optimizeStepLabel, setOptimizeStepLabel] = useState('');
   const [lastOptSummary, setLastOptSummary] = useState<OptimizationSummary | null>(null);
 
-  // Real-time Performance Monitor telemetry state
+  // Real-time Performance Monitor telemetry & process state
   const [sampleIntervalMs, setSampleIntervalMs] = useState<1000 | 2000 | 5000>(1000);
   const [isTelemetryPaused, setIsTelemetryPaused] = useState(false);
+  const [processes, setProcesses] = useState<ProcessEntry[]>(() => createInitialProcesses());
   const tickRef = useRef(24);
 
   const isOptimized = useMemo(
@@ -121,7 +154,22 @@ export default function App() {
     savePersistedState(state);
   }, [state]);
 
-  // Sync Electron native maximize state & hardware snapshot
+  // Sync Windows tray, login startup, & scheduled cleanup settings with Electron
+  useEffect(() => {
+    if (window.rjspDesktop?.system.syncTraySchedule) {
+      void window.rjspDesktop.system.syncTraySchedule({
+        minimizeToTray: state.settings.minimizeToTray,
+        scheduledCleanup: state.settings.scheduledCleanup,
+        launchAtStartupMinimized: state.settings.launchAtStartupMinimized,
+      });
+    }
+  }, [
+    state.settings.minimizeToTray,
+    state.settings.scheduledCleanup,
+    state.settings.launchAtStartupMinimized,
+  ]);
+
+  // Sync Electron native maximize state, hardware snapshot, and scheduled tray events
   useEffect(() => {
     const desktop = window.rjspDesktop;
     if (!desktop?.isNativeDesktop) return;
@@ -131,31 +179,79 @@ export default function App() {
       if (active) setIsMaximized(max);
     });
 
-    const unsub = desktop.windowControls.onMaximizeChange((max) => {
+    const unsubMax = desktop.windowControls.onMaximizeChange((max) => {
       setIsMaximized(max);
+    });
+
+    const unsubSched = desktop.system.onScheduledCleanup?.((ts) => {
+      setState((prev) => ({
+        ...prev,
+        backups: [
+          {
+            id: `bk-sched-${ts}`,
+            timestamp: ts,
+            kind: 'recycle-quarantine' as const,
+            title: 'Scheduled Tray Cleanup Completed',
+            detail: 'Background tray timer quarantined temporary files to Recycle Bin.',
+            restorable: false,
+            restored: false,
+          },
+          ...prev.backups,
+        ].slice(0, 20),
+      }));
     });
 
     if (desktop.system.getInitialState) {
       void desktop.system.getInitialState().then((nativeSnap) => {
-        if (!active || !nativeSnap?.metrics) return;
-        setState((prev) => ({
-          ...prev,
-          metrics: {
-            ...prev.metrics,
-            memoryTotalGb: nativeSnap.metrics?.memoryTotalGb ?? prev.metrics.memoryTotalGb,
-            memoryUsedGb: nativeSnap.metrics?.memoryUsedGb ?? prev.metrics.memoryUsedGb,
-          },
-        }));
+        if (!active || !nativeSnap) return;
+        setState((prev) => {
+          const nextStartup =
+            nativeSnap.startupItems && nativeSnap.startupItems.length > 0
+              ? nativeSnap.startupItems
+              : prev.startupItems;
+          const nextJunk =
+            nativeSnap.junkCategories && nativeSnap.junkCategories.length > 0
+              ? nativeSnap.junkCategories
+              : prev.junkCategories;
+          const nextPrograms =
+            nativeSnap.programs && nativeSnap.programs.length > 0
+              ? nativeSnap.programs
+              : prev.programs;
+          const nextPlans =
+            nativeSnap.powerPlans && nativeSnap.powerPlans.length > 0
+              ? nativeSnap.powerPlans
+              : prev.powerPlans;
+          const nextAppx =
+            nativeSnap.appxPackages && nativeSnap.appxPackages.length > 0
+              ? nativeSnap.appxPackages
+              : prev.appxPackages;
+          const nextBoot = calculateEstimatedBootSeconds(nextStartup);
+          return {
+            ...prev,
+            startupItems: nextStartup,
+            junkCategories: nextJunk,
+            programs: nextPrograms,
+            powerPlans: nextPlans,
+            appxPackages: nextAppx,
+            metrics: {
+              ...prev.metrics,
+              memoryTotalGb: nativeSnap.metrics?.memoryTotalGb ?? prev.metrics.memoryTotalGb,
+              memoryUsedGb: nativeSnap.metrics?.memoryUsedGb ?? prev.metrics.memoryUsedGb,
+              estimatedBootSeconds: nextBoot,
+            },
+          };
+        });
       });
     }
 
     return () => {
       active = false;
-      unsub();
+      unsubMax();
+      unsubSched?.();
     };
   }, []);
 
-  // Real-time system performance monitor sampling loop
+  // Real-time system performance monitor & process sampling loop
   useEffect(() => {
     if (isTelemetryPaused || isClosedWeb) return;
 
@@ -167,6 +263,12 @@ export default function App() {
         try {
           const live = await window.rjspDesktop.system.getLiveTelemetry();
           if (live) {
+            if (live.processes && live.processes.length > 0) {
+              setProcesses(live.processes);
+            } else {
+              setProcesses((prev) => stepProcessesSample(prev, tickRef.current));
+            }
+
             setTelemetryHistory((prev) => {
               const last = prev[prev.length - 1] ?? null;
               const next = computeNextTelemetrySample(
@@ -174,10 +276,23 @@ export default function App() {
                 {
                   ...anchor,
                   baseCpu: live.cpuPercent,
+                  cpuTempCelsius: live.cpuTempCelsius,
                   baseRamUsedGb: live.ramUsedGb,
                   ramTotalGb: live.ramTotalGb,
                   diskUsedGb: live.diskUsedGb,
                   diskTotalGb: live.diskTotalGb,
+                  gpuPercent: live.gpuPercent,
+                  gpuTempCelsius: live.gpuTempCelsius,
+                  gpuVramUsedGb: live.gpuVramUsedGb,
+                  gpuVramTotalGb: live.gpuVramTotalGb,
+                  gpuName: live.gpuName,
+                  netDownMbps: live.netDownMbps,
+                  netUpMbps: live.netUpMbps,
+                  netAdapterName: live.netAdapterName,
+                  pingGatewayMs: live.pingGatewayMs,
+                  pingDnsMs: live.pingDnsMs,
+                  packetLossPercent: live.packetLossPercent,
+                  volumes: live.volumes,
                   tick: tickRef.current,
                 },
                 Date.now()
@@ -191,6 +306,7 @@ export default function App() {
         }
       }
 
+      setProcesses((prev) => stepProcessesSample(prev, tickRef.current));
       setTelemetryHistory((prev) => {
         const last = prev[prev.length - 1] ?? null;
         const next = computeNextTelemetrySample(
@@ -217,6 +333,31 @@ export default function App() {
     [state.junkCategories]
   );
 
+  const latestTelemetry = telemetryHistory[telemetryHistory.length - 1];
+
+  const thresholdAlerts: ThresholdAlert[] = useMemo(() => {
+    if (!latestTelemetry) return [];
+    return evaluateThresholdAlerts(latestTelemetry, junkSummary.totalBytes, state.settings).filter(
+      (a) => !dismissedAlertIds.includes(a.id)
+    );
+  }, [latestTelemetry, junkSummary.totalBytes, state.settings, dismissedAlertIds]);
+
+  // Dispatch native Windows Toast notifications with 5-minute cooldown per alert type
+  useEffect(() => {
+    if (!window.rjspDesktop?.system.showToastNotification) return;
+    const now = Date.now();
+    for (const alert of thresholdAlerts) {
+      const lastSent = notifiedNativeRef.current[alert.id] ?? 0;
+      if (now - lastSent > 300_000) {
+        notifiedNativeRef.current[alert.id] = now;
+        void window.rjspDesktop.system.showToastNotification({
+          title: `RJSP Toolbox · ${alert.title}`,
+          body: alert.message,
+        });
+      }
+    }
+  }, [thresholdAlerts]);
+
   const handleRunFullOptimize = useCallback(() => {
     if (isOptimizing) return;
     setIsOptimizing(true);
@@ -225,20 +366,30 @@ export default function App() {
 
     window.setTimeout(() => {
       setOptimizeProgress(48);
-      setOptimizeStepLabel('Tuning high-impact startup delays...');
+      setOptimizeStepLabel('Backing up startup keys and tuning launch delays...');
     }, 180);
 
     window.setTimeout(() => {
       setOptimizeProgress(78);
-      setOptimizeStepLabel('Trimming standby memory and flushing DNS cache...');
+      setOptimizeStepLabel('Quarantining junk to Recycle Bin and trimming standby memory...');
     }, 360);
 
     window.setTimeout(() => {
       if (window.rjspDesktop?.system.runFullOptimize) {
-        void window.rjspDesktop.system.runFullOptimize(state);
+        void window.rjspDesktop.system.runFullOptimize({
+          useRecycleBin: state.settings.quarantineToRecycleBin,
+        });
       }
       setState((prev) => {
         const { nextState, summary } = runFullAutoOptimization(prev, new Date().toISOString());
+        if (window.rjspDesktop?.system.toggleStartupItem) {
+          for (const item of nextState.startupItems) {
+            const wasEnabled = prev.startupItems.find((s) => s.id === item.id)?.enabled;
+            if (wasEnabled && !item.enabled) {
+              void window.rjspDesktop.system.toggleStartupItem(item);
+            }
+          }
+        }
         setLastOptSummary(summary);
         return nextState;
       });
@@ -246,9 +397,12 @@ export default function App() {
       setOptimizeStepLabel('Complete');
       setIsOptimizing(false);
     }, 560);
-  }, [isOptimizing, state]);
+  }, [isOptimizing, state.settings.quarantineToRecycleBin]);
 
   const handleTrimMemory = useCallback(() => {
+    if (window.rjspDesktop?.system.trimMemory) {
+      void window.rjspDesktop.system.trimMemory();
+    }
     setState((prev) => {
       const nextMem = Math.max(4.4, Number((prev.metrics.memoryUsedGb - 1.1).toFixed(1)));
       const trimmedMb = Math.max(120, Math.round((prev.metrics.memoryUsedGb - nextMem) * 1024));
@@ -268,13 +422,83 @@ export default function App() {
     });
   }, []);
 
+  const handleEndProcess = useCallback(
+    (pid: number): ProcessEntry | null => {
+      const res = terminateProcessEntry(processes, pid);
+      if (!res.terminated) return null;
+
+      if (window.rjspDesktop?.system.killProcess) {
+        void window.rjspDesktop.system.killProcess(pid);
+      }
+
+      setProcesses(res.processes);
+      setState((prev) => {
+        const freedGb = res.terminated!.memoryMb / 1024;
+        const nextMem = Math.max(3.6, Number((prev.metrics.memoryUsedGb - freedGb).toFixed(1)));
+        const nextCpu = Math.max(
+          4,
+          Number((prev.metrics.cpuUsagePercent - res.terminated!.cpuPercent * 0.6).toFixed(0))
+        );
+        return {
+          ...prev,
+          metrics: {
+            ...prev.metrics,
+            cpuUsagePercent: nextCpu,
+            memoryUsedGb: nextMem,
+            memoryFreedMbSession: prev.metrics.memoryFreedMbSession + res.terminated!.memoryMb,
+          },
+        };
+      });
+
+      return res.terminated;
+    },
+    [processes]
+  );
+
+  const handleChangeProcessPriority = useCallback(
+    (pid: number, priority: ProcessPriorityClass): ProcessEntry | null => {
+      const res = setProcessPriorityEntry(processes, pid, priority);
+      if (!res.updated) return null;
+      if (window.rjspDesktop?.system.setProcessPriority) {
+        void window.rjspDesktop.system.setProcessPriority({ pid, priority });
+      }
+      setProcesses(res.processes);
+      return res.updated;
+    },
+    [processes]
+  );
+
   const handleToggleStartupItem = useCallback((id: string) => {
     setState((prev) => {
+      const target = prev.startupItems.find((item) => item.id === id);
       const updatedItems = toggleStartupItem(prev.startupItems, id);
+      const toggledItem = updatedItems.find((item) => item.id === id);
       const nextBoot = calculateEstimatedBootSeconds(updatedItems);
+
+      if (toggledItem && window.rjspDesktop?.system.toggleStartupItem) {
+        void window.rjspDesktop.system.toggleStartupItem(toggledItem);
+      }
+
+      let nextBackups = prev.backups;
+      if (target?.enabled && toggledItem && !toggledItem.enabled && prev.settings.backupRegistryOnChange) {
+        const ts = new Date().toISOString();
+        const backupEntry: BackupEntry = {
+          id: `bk-st-${id}-${ts}`,
+          timestamp: ts,
+          kind: 'startup-backup',
+          title: `Backed Up ${toggledItem.name}`,
+          detail: `Saved ${toggledItem.location} state before disabling startup launch`,
+          targetIds: [toggledItem.id],
+          restorable: true,
+          restored: false,
+        };
+        nextBackups = [backupEntry, ...prev.backups].slice(0, 20);
+      }
+
       return {
         ...prev,
         startupItems: updatedItems,
+        backups: nextBackups,
         metrics: {
           ...prev.metrics,
           estimatedBootSeconds: nextBoot,
@@ -292,9 +516,38 @@ export default function App() {
         bootSavedSeconds: optimized.bootSavedSeconds,
       };
       const nextBoot = calculateEstimatedBootSeconds(optimized.items);
+
+      if (window.rjspDesktop?.system.toggleStartupItem && optimized.disabledIds.length > 0) {
+        const idSet = new Set(optimized.disabledIds);
+        for (const item of optimized.items) {
+          if (idSet.has(item.id)) {
+            void window.rjspDesktop.system.toggleStartupItem(item);
+          }
+        }
+      }
+
+      let nextBackups = prev.backups;
+      if (optimized.disabledCount > 0 && prev.settings.backupRegistryOnChange) {
+        const ts = new Date().toISOString();
+        nextBackups = [
+          {
+            id: `bk-startup-${ts}`,
+            timestamp: ts,
+            kind: 'startup-backup' as const,
+            title: `Backed Up ${optimized.disabledCount} Startup Entries`,
+            detail: `Saved HKCU/HKLM Run snapshot before disabling (-${optimized.bootSavedSeconds}s boot)`,
+            targetIds: optimized.disabledIds,
+            restorable: true,
+            restored: false,
+          },
+          ...prev.backups,
+        ].slice(0, 20);
+      }
+
       return {
         ...prev,
         startupItems: optimized.items,
+        backups: nextBackups,
         metrics: {
           ...prev.metrics,
           estimatedBootSeconds: nextBoot,
@@ -307,7 +560,7 @@ export default function App() {
                 status: 'optimized',
                 lastResult:
                   optimized.disabledCount > 0
-                    ? `Disabled ${optimized.disabledCount} startup items (-${optimized.bootSavedSeconds}s boot)`
+                    ? `Backed up & disabled ${optimized.disabledCount} startup items (-${optimized.bootSavedSeconds}s boot)`
                     : 'Startup sequence already tuned',
               }
             : m
@@ -334,14 +587,38 @@ export default function App() {
   const handleCleanSelectedJunk = useCallback(() => {
     let summary = { cleanedBytes: 0, filesRemoved: 0 };
     setState((prev) => {
+      const targetPaths = extractSelectedJunkPaths(prev.junkCategories);
       const res = cleanSelectedJunk(prev.junkCategories);
       summary = { cleanedBytes: res.cleanedBytes, filesRemoved: res.filesRemoved };
-      if (window.rjspDesktop?.system.cleanJunkCategories) {
-        void window.rjspDesktop.system.cleanJunkCategories(prev.junkCategories);
+
+      if (window.rjspDesktop?.system.cleanJunkCategories && targetPaths.length > 0) {
+        void window.rjspDesktop.system.cleanJunkCategories({
+          paths: targetPaths,
+          useRecycleBin: prev.settings.quarantineToRecycleBin,
+        });
       }
+
+      let nextBackups = prev.backups;
+      if (res.cleanedBytes > 0 && prev.settings.quarantineToRecycleBin) {
+        const ts = new Date().toISOString();
+        nextBackups = [
+          {
+            id: `bk-junk-${ts}`,
+            timestamp: ts,
+            kind: 'recycle-quarantine' as const,
+            title: 'Quarantined Junk to Recycle Bin',
+            detail: `${res.filesRemoved.toLocaleString()} temporary files (${formatBytes(res.cleanedBytes)}) sent to Recycle Bin`,
+            restorable: false,
+            restored: false,
+          },
+          ...prev.backups,
+        ].slice(0, 20);
+      }
+
       return {
         ...prev,
         junkCategories: res.categories,
+        backups: nextBackups,
         metrics: {
           ...prev.metrics,
           totalSpaceFreedBytes: prev.metrics.totalSpaceFreedBytes + res.cleanedBytes,
@@ -351,7 +628,7 @@ export default function App() {
             ? {
                 ...m,
                 status: 'optimized',
-                lastResult: `Cleaned ${formatBytes(res.cleanedBytes)} (${res.filesRemoved.toLocaleString()} files)`,
+                lastResult: `${prev.settings.quarantineToRecycleBin ? 'Quarantined' : 'Cleaned'} ${formatBytes(res.cleanedBytes)} (${res.filesRemoved.toLocaleString()} files)`,
               }
             : m
         ),
@@ -361,25 +638,360 @@ export default function App() {
   }, []);
 
   const handleRescanJunk = useCallback(() => {
+    if (window.rjspDesktop?.system.rescanJunk) {
+      void window.rjspDesktop.system.rescanJunk().then((liveJunk) => {
+        if (liveJunk && liveJunk.length > 0) {
+          setState((prev) => ({ ...prev, junkCategories: liveJunk }));
+          return;
+        }
+        setState((prev) => ({
+          ...prev,
+          junkCategories: rescanJunkCategories(prev.junkCategories),
+        }));
+      });
+      return;
+    }
     setState((prev) => ({
       ...prev,
       junkCategories: rescanJunkCategories(prev.junkCategories),
     }));
   }, []);
 
+  const handleToggleScanFolder = useCallback((folder: string) => {
+    setState((prev) => {
+      const exists = prev.settings.duplicateScanFolders.includes(folder);
+      const nextFolders = exists
+        ? prev.settings.duplicateScanFolders.filter((f) => f !== folder)
+        : [...prev.settings.duplicateScanFolders, folder];
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          duplicateScanFolders: nextFolders.length > 0 ? nextFolders : [folder],
+        },
+      };
+    });
+  }, []);
+
+  const handleScanLargeAndDuplicates = useCallback(() => {
+    if (window.rjspDesktop?.system.scanLargeAndDuplicates) {
+      void window.rjspDesktop.system
+        .scanLargeAndDuplicates(state.settings.duplicateScanFolders)
+        .then((liveFiles) => {
+          if (liveFiles && liveFiles.length > 0) {
+            setState((prev) => ({ ...prev, scannedFiles: liveFiles }));
+          }
+        });
+    } else {
+      setState((prev) => ({
+        ...prev,
+        scannedFiles:
+          prev.scannedFiles.length > 0
+            ? prev.scannedFiles
+            : createInitialToolboxState().scannedFiles.filter((f) =>
+                prev.settings.duplicateScanFolders.includes(f.directory)
+              ),
+      }));
+    }
+  }, [state.settings.duplicateScanFolders]);
+
+  const handleQuarantineScannedFile = useCallback((fileId: string): ScannedFileItem | null => {
+    let quarantinedItem: ScannedFileItem | null = null;
+    setState((prev) => {
+      const res = quarantineScannedFile(prev.scannedFiles, fileId);
+      quarantinedItem = res.quarantined;
+      if (!res.quarantined) return prev;
+
+      if (window.rjspDesktop?.system.quarantineFilePaths) {
+        void window.rjspDesktop.system.quarantineFilePaths({
+          paths: [res.quarantined.fullPath],
+          useRecycleBin: prev.settings.quarantineToRecycleBin,
+        });
+      }
+
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-sf-${fileId}-${ts}`,
+        timestamp: ts,
+        kind: 'recycle-quarantine',
+        title: `Quarantined ${res.quarantined.name}`,
+        detail: `Moved ${formatBytes(res.quarantined.sizeBytes)} (${res.quarantined.kind}) from ${res.quarantined.directory}`,
+        restorable: false,
+        restored: false,
+      };
+
+      return {
+        ...prev,
+        scannedFiles: res.files,
+        backups: [backupEntry, ...prev.backups].slice(0, 20),
+        metrics: {
+          ...prev.metrics,
+          totalSpaceFreedBytes: prev.metrics.totalSpaceFreedBytes + res.quarantined.sizeBytes,
+        },
+      };
+    });
+    return quarantinedItem;
+  }, []);
+
+  const handleQuarantineAllDuplicates = useCallback(() => {
+    let summary = { removedCount: 0, freedBytes: 0 };
+    setState((prev) => {
+      const res = quarantineDuplicateScannedFiles(prev.scannedFiles);
+      summary = { removedCount: res.removedCount, freedBytes: res.freedBytes };
+      if (res.removedCount === 0) return prev;
+
+      if (window.rjspDesktop?.system.quarantineFilePaths) {
+        void window.rjspDesktop.system.quarantineFilePaths({
+          paths: res.removedPaths,
+          useRecycleBin: prev.settings.quarantineToRecycleBin,
+        });
+      }
+
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-dup-batch-${ts}`,
+        timestamp: ts,
+        kind: 'recycle-quarantine',
+        title: `Quarantined ${res.removedCount} Duplicate Files`,
+        detail: `Moved ${formatBytes(res.freedBytes)} of SHA-256 duplicates to Recycle Bin`,
+        restorable: false,
+        restored: false,
+      };
+
+      return {
+        ...prev,
+        scannedFiles: res.files,
+        backups: [backupEntry, ...prev.backups].slice(0, 20),
+        metrics: {
+          ...prev.metrics,
+          totalSpaceFreedBytes: prev.metrics.totalSpaceFreedBytes + res.freedBytes,
+        },
+      };
+    });
+    return summary;
+  }, []);
+
+  const handleSwitchPowerPlan = useCallback((planId: PowerPlanId) => {
+    setState((prev) => {
+      const target = prev.powerPlans.find((p) => p.id === planId);
+      if (target && window.rjspDesktop?.system.switchPowerPlan) {
+        void window.rjspDesktop.system.switchPowerPlan({ planId, guid: target.guid });
+      }
+      const nextPlans = switchPowerPlan(prev.powerPlans, planId);
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-pwr-${planId}-${ts}`,
+        timestamp: ts,
+        kind: 'power-plan',
+        title: `Activated Power Plan: ${target?.name ?? planId}`,
+        detail: 'Updated active Windows powercfg scheme for workload responsiveness',
+        restorable: false,
+        restored: false,
+      };
+      return {
+        ...prev,
+        powerPlans: nextPlans,
+        backups: [backupEntry, ...prev.backups].slice(0, 20),
+      };
+    });
+  }, []);
+
+  const handleTogglePrivacyTweak = useCallback((tweakId: string) => {
+    setState((prev) => {
+      const target = prev.privacyTweaks.find((t) => t.id === tweakId);
+      const nextTweaks = togglePrivacyTweak(prev.privacyTweaks, tweakId);
+      const updated = nextTweaks.find((t) => t.id === tweakId);
+
+      if (updated && window.rjspDesktop?.system.applyPrivacyTweak) {
+        void window.rjspDesktop.system.applyPrivacyTweak({
+          tweakId,
+          enabled: updated.enabled,
+        });
+      }
+
+      let nextBackups = prev.backups;
+      if (target && !target.enabled && updated?.enabled && prev.settings.backupRegistryOnChange) {
+        const ts = new Date().toISOString();
+        nextBackups = [
+          {
+            id: `bk-tw-${tweakId}-${ts}`,
+            timestamp: ts,
+            kind: 'privacy-tweak-backup' as const,
+            title: `Backed Up Privacy Tweak: ${updated.name}`,
+            detail: `Saved ${updated.registryOrService} prior to applying optimization`,
+            targetIds: [tweakId],
+            restorable: true,
+            restored: false,
+          },
+          ...prev.backups,
+        ].slice(0, 20);
+      }
+
+      return {
+        ...prev,
+        privacyTweaks: nextTweaks,
+        backups: nextBackups,
+      };
+    });
+  }, []);
+
+  const handleOptimizeRecommendedTweaks = useCallback(() => {
+    let appliedCount = 0;
+    setState((prev) => {
+      const res = optimizeRecommendedPrivacyTweaks(prev.privacyTweaks);
+      appliedCount = res.appliedIds.length;
+      if (appliedCount === 0) return prev;
+
+      if (window.rjspDesktop?.system.applyPrivacyTweak) {
+        for (const id of res.appliedIds) {
+          void window.rjspDesktop.system.applyPrivacyTweak({ tweakId: id, enabled: true });
+        }
+      }
+
+      let nextBackups = prev.backups;
+      if (prev.settings.backupRegistryOnChange) {
+        const ts = new Date().toISOString();
+        nextBackups = [
+          {
+            id: `bk-tw-batch-${ts}`,
+            timestamp: ts,
+            kind: 'privacy-tweak-backup' as const,
+            title: `Applied ${appliedCount} Privacy & Service Tweaks`,
+            detail: 'Saved registry & service state snapshots for one-click rollback',
+            targetIds: res.appliedIds,
+            restorable: true,
+            restored: false,
+          },
+          ...prev.backups,
+        ].slice(0, 20);
+      }
+
+      return {
+        ...prev,
+        privacyTweaks: res.tweaks,
+        backups: nextBackups,
+      };
+    });
+    return { appliedCount };
+  }, []);
+
+  const handleRemoveAppxPackage = useCallback((appxId: string): AppxPackageItem | null => {
+    let removedPkg: AppxPackageItem | null = null;
+    setState((prev) => {
+      const res = removeAppxPackageEntry(prev.appxPackages, appxId);
+      removedPkg = res.removed;
+      if (!res.removed) return prev;
+
+      if (window.rjspDesktop?.system.removeAppxPackage) {
+        void window.rjspDesktop.system.removeAppxPackage(res.removed.packageFullName);
+      }
+
+      const ts = new Date().toISOString();
+      const backupEntry: BackupEntry = {
+        id: `bk-appx-${appxId}-${ts}`,
+        timestamp: ts,
+        kind: 'appx-remove',
+        title: `Removed Appx Package: ${res.removed.name}`,
+        detail: `Uninstalled ${res.removed.packageFullName} (${formatBytes(res.removed.sizeBytes)})`,
+        restorable: false,
+        restored: false,
+      };
+
+      return {
+        ...prev,
+        appxPackages: res.packages,
+        backups: [backupEntry, ...prev.backups].slice(0, 20),
+        metrics: {
+          ...prev.metrics,
+          totalSpaceFreedBytes: prev.metrics.totalSpaceFreedBytes + res.removed.sizeBytes,
+          uninstalledAppsCount: prev.metrics.uninstalledAppsCount + 1,
+        },
+      };
+    });
+    return removedPkg;
+  }, []);
+
+  const handleExportAuditReport = useCallback(
+    (format: 'json' | 'txt') => {
+      const report = buildAuditReportData(state, processes, isNativeElectron());
+      const stamp = report.generatedAt.slice(0, 10);
+      if (format === 'json') {
+        triggerTextFileDownload(
+          `RJSP-Toolbox-Audit-Report-${stamp}.json`,
+          JSON.stringify(report, null, 2),
+          'application/json'
+        );
+      } else {
+        triggerTextFileDownload(
+          `RJSP-Toolbox-Audit-Report-${stamp}.txt`,
+          formatAuditReportText(report),
+          'text/plain;charset=utf-8'
+        );
+      }
+    },
+    [state, processes]
+  );
+
   const handleUninstallProgram = useCallback((programId: string): UninstallResult | null => {
     let uninstallSummary: UninstallResult | null = null;
     setState((prev) => {
+      const target = prev.programs.find((p) => p.id === programId);
+      if (!target) return prev;
+
+      const createRestorePoint = prev.settings.createRestorePointOnUninstall;
+      const backupRegistry = prev.settings.backupRegistryOnChange;
+
+      if (window.rjspDesktop?.system.uninstallProgram) {
+        void window.rjspDesktop.system.uninstallProgram({
+          program: target,
+          createRestorePoint,
+          backupRegistry,
+          purgeLeftovers: prev.settings.deepLeftoverPurge,
+          quarantineToRecycleBin: prev.settings.quarantineToRecycleBin,
+        });
+      }
+
       const { programs, result } = removeProgramAndLeftovers(
         prev.programs,
         programId,
-        prev.settings.deepLeftoverPurge
+        prev.settings.deepLeftoverPurge,
+        {
+          restorePointCreated: createRestorePoint,
+          registryBackupCreated: backupRegistry,
+        }
       );
       uninstallSummary = result;
       if (!result) return prev;
+
+      const ts = new Date().toISOString();
+      const addedBackups: BackupEntry[] = [];
+      if (result.registryBackupCreated) {
+        addedBackups.push({
+          id: `bk-reg-${programId}-${ts}`,
+          timestamp: ts,
+          kind: 'registry-backup',
+          title: `Backed Up ${result.programName} Registry Keys`,
+          detail: 'Exported .reg rollback snapshot prior to silent leftover purge',
+          restorable: true,
+          restored: false,
+        });
+      }
+      if (result.restorePointCreated) {
+        addedBackups.push({
+          id: `bk-rp-${programId}-${ts}`,
+          timestamp: ts,
+          kind: 'restore-point',
+          title: `Windows Restore Point (${result.programName})`,
+          detail: 'Created pre-uninstall system checkpoint prior to silent removal',
+          restorable: false,
+          restored: false,
+        });
+      }
+
       return {
         ...prev,
         programs,
+        backups: [...addedBackups, ...prev.backups].slice(0, 20),
         metrics: {
           ...prev.metrics,
           totalSpaceFreedBytes: prev.metrics.totalSpaceFreedBytes + result.reclaimedBytes,
@@ -391,6 +1003,43 @@ export default function App() {
     return uninstallSummary;
   }, []);
 
+  const handleRestoreBackup = useCallback(
+    (backupId: string) => {
+      const target = state.backups.find((b) => b.id === backupId);
+      if (!target || !target.restorable || target.restored) return;
+
+      if (target.backupPath && window.rjspDesktop?.system.restoreBackup) {
+        void window.rjspDesktop.system.restoreBackup(target.backupPath);
+      }
+
+      if (
+        target.kind === 'startup-backup' &&
+        target.targetIds &&
+        window.rjspDesktop?.system.toggleStartupItem
+      ) {
+        const idSet = new Set(target.targetIds);
+        for (const item of state.startupItems) {
+          if (idSet.has(item.id)) {
+            void window.rjspDesktop.system.toggleStartupItem({ ...item, enabled: true });
+          }
+        }
+      }
+
+      if (
+        target.kind === 'privacy-tweak-backup' &&
+        target.targetIds &&
+        window.rjspDesktop?.system.applyPrivacyTweak
+      ) {
+        for (const tweakId of target.targetIds) {
+          void window.rjspDesktop.system.applyPrivacyTweak({ tweakId, enabled: false });
+        }
+      }
+
+      setState((prev) => restoreSafetyBackup(prev, backupId));
+    },
+    [state.backups, state.startupItems]
+  );
+
   const handleUpdateSettings = useCallback((partial: Partial<AppSettings>) => {
     setState((prev) => ({
       ...prev,
@@ -400,6 +1049,8 @@ export default function App() {
 
   const handleResetWorkspace = useCallback(() => {
     const fresh = createInitialToolboxState();
+    setProcesses(createInitialProcesses());
+    setDismissedAlertIds([]);
     setState((prev) => ({
       ...fresh,
       settings: prev.settings,
@@ -411,9 +1062,10 @@ export default function App() {
     if (isNativeElectron()) {
       void minimizeAppWindow();
     } else {
+      setIsTrayWeb(state.settings.minimizeToTray);
       setIsMinimizedWeb(true);
     }
-  }, []);
+  }, [state.settings.minimizeToTray]);
 
   const handleToggleMaximize = useCallback(() => {
     if (isNativeElectron()) {
@@ -428,10 +1080,13 @@ export default function App() {
   const handleClose = useCallback(() => {
     if (isNativeElectron()) {
       void closeAppWindow();
+    } else if (state.settings.minimizeToTray) {
+      setIsTrayWeb(true);
+      setIsMinimizedWeb(true);
     } else {
       setIsClosedWeb(true);
     }
-  }, []);
+  }, [state.settings.minimizeToTray]);
 
   if (isClosedWeb) {
     return (
@@ -465,16 +1120,36 @@ export default function App() {
     return (
       <div
         data-accent={state.settings.accent}
-        className="flex h-screen w-screen items-end justify-start bg-[#121316] p-6"
+        className="flex h-screen w-screen items-end justify-end bg-[#121316] p-6"
       >
-        <button
-          type="button"
-          onClick={() => setIsMinimizedWeb(false)}
-          className="btn-press flex items-center gap-2.5 rounded-lg border border-[#32353D] bg-[#202227] px-4 py-2.5 text-xs font-semibold text-[#F3F4F6] shadow-xl hover:bg-[#282B33]"
-        >
-          <img src="./icon.png" alt="" width={18} height={18} className="h-4.5 w-4.5 rounded" />
-          <span>Restore RJSP Toolbox</span>
-        </button>
+        <div className="flex items-center gap-2 rounded-xl border border-[#32353D] bg-[#202227] p-2 shadow-2xl">
+          <button
+            type="button"
+            onClick={() => {
+              setIsMinimizedWeb(false);
+              setIsTrayWeb(false);
+            }}
+            className="btn-press flex items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-semibold text-[#F3F4F6] hover:bg-[#282B33]"
+          >
+            <img src="./icon.png" alt="" width={18} height={18} className="h-4.5 w-4.5 rounded" />
+            <span>
+              {isTrayWeb
+                ? 'RJSP Toolbox (System Tray · Click to Restore)'
+                : 'Restore RJSP Toolbox'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setIsMinimizedWeb(false);
+              setIsTrayWeb(false);
+              setIsClosedWeb(true);
+            }}
+            className="btn-press rounded-lg border border-[#343842] bg-[#181A1E] px-3 py-2 text-xs font-medium text-[#9BA1AE] hover:text-white"
+          >
+            Exit
+          </button>
+        </div>
       </div>
     );
   }
@@ -497,10 +1172,12 @@ export default function App() {
       >
         <TitleBar
           isMaximized={isMaximized}
+          showInstallerButton={!isNativeElectron()}
           onMinimize={handleMinimize}
           onToggleMaximize={handleToggleMaximize}
           onClose={handleClose}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenInstaller={() => setInstallerOpen(true)}
         />
 
         <TabNavigation
@@ -509,14 +1186,65 @@ export default function App() {
           activeStartupCount={startupSummary.active}
           reclaimableJunkLabel={formatBytes(junkSummary.totalBytes)}
           installedAppsCount={state.programs.length}
+          appxCount={state.appxPackages.length}
         />
+
+        {thresholdAlerts.length > 0 && (
+          <div
+            role="status"
+            aria-label="Threshold alert notifications"
+            className="shrink-0 border-b border-[#3F3222] bg-[#241E16] px-4 py-2 sm:px-6"
+          >
+            <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-[#FDE68A]">
+                <Bell className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+                <span className="font-semibold">{thresholdAlerts[0].title}:</span>
+                <span className="text-[#E5D3B3]">{thresholdAlerts[0].message}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {thresholdAlerts[0].id === 'junk-high' && activeTab !== 'junk' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('junk')}
+                    className="font-medium text-[var(--accent-text)] hover:underline whitespace-nowrap"
+                  >
+                    Open Junk Cleaner
+                  </button>
+                )}
+                {thresholdAlerts[0].id === 'ram-high' && (
+                  <button
+                    type="button"
+                    onClick={handleTrimMemory}
+                    className="font-medium text-[var(--accent-text)] hover:underline whitespace-nowrap"
+                  >
+                    Trim RAM Now
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Dismiss threshold alert"
+                  onClick={() =>
+                    setDismissedAlertIds((prev) => [...prev, thresholdAlerts[0].id])
+                  }
+                  className="rounded p-0.5 text-[#A89B86] hover:text-white"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
           <div className="mx-auto max-w-6xl">
             {activeTab === 'optimizer' && (
               <SystemOptimizerTab
                 metrics={state.metrics}
+                baseline={state.baseline}
+                currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
                 modules={state.modules}
+                backups={state.backups}
+                settings={state.settings}
                 reclaimableJunkBytes={junkSummary.selectedBytes}
                 highImpactStartupCount={startupSummary.highImpactActive}
                 isOptimizing={isOptimizing}
@@ -524,6 +1252,8 @@ export default function App() {
                 activeStepLabel={optimizeStepLabel}
                 lastSummary={lastOptSummary}
                 onRunFullOptimize={handleRunFullOptimize}
+                onRestoreBackup={handleRestoreBackup}
+                onExportAuditReport={handleExportAuditReport}
                 onNavigateTab={setActiveTab}
               />
             )}
@@ -531,13 +1261,17 @@ export default function App() {
             {activeTab === 'monitor' && (
               <PerformanceMonitorTab
                 history={telemetryHistory}
+                processes={processes}
                 sampleIntervalMs={sampleIntervalMs}
                 isPaused={isTelemetryPaused}
                 activeStartupCount={startupSummary.active}
                 reclaimableJunkLabel={formatBytes(junkSummary.totalBytes)}
+                tempAlertThresholdC={state.settings.tempAlertThresholdC}
                 onChangeInterval={setSampleIntervalMs}
                 onTogglePause={() => setIsTelemetryPaused((p) => !p)}
                 onTrimMemory={handleTrimMemory}
+                onEndProcess={handleEndProcess}
+                onChangeProcessPriority={handleChangeProcessPriority}
                 onNavigateTab={setActiveTab}
               />
             )}
@@ -553,11 +1287,18 @@ export default function App() {
             {activeTab === 'junk' && (
               <JunkCleanerTab
                 categories={state.junkCategories}
+                scannedFiles={state.scannedFiles}
+                scanFolders={state.settings.duplicateScanFolders}
                 totalSpaceFreedBytes={state.metrics.totalSpaceFreedBytes}
+                quarantineToRecycleBin={state.settings.quarantineToRecycleBin}
                 onToggleCategory={handleToggleJunkCategory}
                 onSelectSafeDefaults={handleSelectSafeJunkDefaults}
                 onCleanSelected={handleCleanSelectedJunk}
                 onRescan={handleRescanJunk}
+                onToggleScanFolder={handleToggleScanFolder}
+                onScanLargeAndDuplicates={handleScanLargeAndDuplicates}
+                onQuarantineScannedFile={handleQuarantineScannedFile}
+                onQuarantineAllDuplicates={handleQuarantineAllDuplicates}
               />
             )}
 
@@ -570,6 +1311,18 @@ export default function App() {
                 onUninstallProgram={handleUninstallProgram}
               />
             )}
+
+            {activeTab === 'privacy' && (
+              <PrivacyTweaksTab
+                powerPlans={state.powerPlans}
+                privacyTweaks={state.privacyTweaks}
+                appxPackages={state.appxPackages}
+                onSwitchPowerPlan={handleSwitchPowerPlan}
+                onTogglePrivacyTweak={handleTogglePrivacyTweak}
+                onOptimizeRecommendedTweaks={handleOptimizeRecommendedTweaks}
+                onRemoveAppxPackage={handleRemoveAppxPackage}
+              />
+            )}
           </div>
         </main>
       </div>
@@ -580,6 +1333,11 @@ export default function App() {
         onUpdateSettings={handleUpdateSettings}
         onResetWorkspace={handleResetWorkspace}
         onClose={() => setSettingsOpen(false)}
+      />
+
+      <InstallerDownloadModal
+        open={installerOpen}
+        onClose={() => setInstallerOpen(false)}
       />
     </div>
   );

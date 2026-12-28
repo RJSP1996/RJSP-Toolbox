@@ -1,39 +1,24 @@
-# RJSP Toolbox — Windows Desktop Build & Installer Guide
+# RJSP Toolbox (v1.4.1) — Windows Desktop Build & Installer Guide
 
 RJSP Toolbox uses **one shared UI codebase** (`src/`) for both the Web UI Preview and the native **Electron Windows Desktop Application** (`electron/`).
 
-## Build Kit Contents
+## Build Kit Contents (`RJSP-Toolbox-BuildKit-v1.4.1.zip`)
 
-- `src/` — Shared React + Tailwind CSS v4 dark grey UI (`System Optimizer`, `Performance Monitor`, `Startup Manager`, `Junk Cleaner`, `Program Uninstaller`)
-- `electron/` — Native Windows desktop host (`main.ts`, `preload.ts`, `windowsBackend.ts`) with frameless custom titlebar, multi-monitor window bounds persistence, single-instance lock, and Windows OS integration
+- `src/` & pre-compiled `dist/` — Shared React + Tailwind CSS v4 dark grey UI (`System Optimizer`, `Performance Monitor`, `Startup Manager`, `Junk Cleaner` + Duplicate/Large Scanner, `Program Uninstaller`, `Privacy & Tweaks`)
+- `electron/` & pre-compiled `dist-electron/` — Native Windows desktop host (`main.ts`, `preload.ts`, `windowsBackend.ts`) with custom titlebar, system tray & `--minimized-tray` login launch, Windows Toast alerts, `powercfg`, `Appx` removal, registry rollback backups, and SHA-256 duplicate file scanner
 - `build/` — Multi-resolution application icons (`icon.ico` with 16/24/32/48/64/128/256px layers, `icon.png`, `icons/*.png`) and NSIS script (`installer.nsh`)
 - `electron-builder.yml` — Self-contained NSIS `.exe` installer configuration
-- `scripts/build-windows.ps1` & `scripts/build-windows.bat` — Automated one-step build & packaging scripts
+- `Build-RJSP-Toolbox-Installer.bat` & `scripts/build-windows.ps1` — Automated one-click build scripts with pre-flight TLS 1.2 / network diagnostics, automatic portable Node.js acquisition (with `curl.exe`, IPv4, mirror, and `winget` fallbacks), isolated packager toolchain, automatic `winCodeSign-2.6.0` pre-extraction (excluding unused macOS `darwin/` symlinks so builds work without Administrator or Developer Mode), and verification of all bundled Chromium/V8/ANGLE/FFmpeg DLLs
 
 ## Building the Windows Installer (`.exe`)
 
-Run on Windows 10/11 (x64) with Node.js 20+ installed:
+1. Extract `RJSP-Toolbox-BuildKit-v1.4.1.zip` on Windows 10/11 (x64).
+2. Double-click **`Build-RJSP-Toolbox-Installer.bat`** (or run `.\scripts\build-windows.ps1` in PowerShell).
 
-```powershell
-.\scripts\build-windows.bat
-```
+The script runs pre-flight network & disk checks, locates or downloads Node.js cleanly using TLS 1.2 / `curl.exe`, installs only the isolated Electron + NSIS packager, pre-extracts `winCodeSign-2.6.0` safely without symbolic links, packages the pre-compiled UI + desktop runtime + required DLLs (`ffmpeg.dll`, `libEGL.dll`, `libGLESv2.dll`, `d3dcompiler_47.dll`, `icudtl.dat`), embeds `build/icon.ico`, and outputs **`release\RJSP-Toolbox-Setup-1.4.1.exe`**.
 
-Or step-by-step in PowerShell:
+## Updating the Version & Re-Packing the Build Kit
 
-```powershell
-npm install
-npm install --no-save electron@^35.0.0 electron-builder@^25.1.8
-npm run generate:icons
-npm run build
-npm run build:electron
-npx electron-builder --win nsis --x64 --config electron-builder.yml
-```
-
-The generated installer (`RJSP-Toolbox-Setup-1.0.0.exe`) and unpacked standalone executable (`release/win-unpacked/RJSP Toolbox.exe`) include all Chromium/Node runtime files, assets, and embedded icons with zero external runtime dependencies.
-
-## Installer Features
-
-- Clean installation into user-selected or default directory (`%LOCALAPPDATA%\Programs\RJSP Toolbox`)
-- Start Menu shortcut (`System Utilities -> RJSP Toolbox`) and optional Desktop shortcut
-- Embedded multi-resolution `RJSP Toolbox` icon across `.exe`, installer, Start Menu, taskbar, and title bar
-- Clean Windows Apps & Features registration and uninstaller that preserves user settings on updates
+Whenever changes are made to the app:
+1. Bump `"version"` in `package.json`.
+2. Run `npm run build:kit` — this syncs `src/core/version.ts`, regenerates icons, pre-compiles `dist/` and `dist-electron/`, and outputs an updated `public/downloads/RJSP-Toolbox-BuildKit-v<version>.zip`.

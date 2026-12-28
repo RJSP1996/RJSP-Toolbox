@@ -1,15 +1,55 @@
-import { createInitialToolboxState } from '../core/data';
+import { createInitialToolboxState, DEFAULT_APP_SETTINGS } from '../core/data';
 import type {
-  AppSettings,
+  AppxPackageItem,
   InstalledProgram,
   JunkCategory,
-  OptimizationSummary,
+  PowerPlanId,
+  PowerPlanOption,
+  ScannedFileItem,
   StartupItem,
   ToolboxState,
-  UninstallResult,
 } from '../core/types';
+import type {
+  DiskVolumeInfo,
+  ProcessEntry,
+  ProcessPriorityClass,
+} from '../core/telemetry';
 
-export interface RjspDesktopApi {
+export interface LiveSystemTelemetrySnapshot {
+  cpuPercent: number;
+  cpuTempCelsius?: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  diskUsedGb: number;
+  diskTotalGb: number;
+  gpuPercent?: number;
+  gpuTempCelsius?: number;
+  gpuVramUsedGb?: number;
+  gpuVramTotalGb?: number;
+  gpuName?: string;
+  netDownMbps?: number;
+  netUpMbps?: number;
+  netAdapterName?: string;
+  pingGatewayMs?: number;
+  pingDnsMs?: number;
+  packetLossPercent?: number;
+  volumes?: DiskVolumeInfo[];
+  processes?: ProcessEntry[];
+}
+
+export interface NativeInitialSnapshot {
+  startupItems?: StartupItem[];
+  junkCategories?: JunkCategory[];
+  programs?: InstalledProgram[];
+  powerPlans?: PowerPlanOption[];
+  appxPackages?: AppxPackageItem[];
+  metrics?: {
+    memoryTotalGb?: number;
+    memoryUsedGb?: number;
+  };
+}
+
+export interface DesktopBridgeApi {
   isNativeDesktop: boolean;
   platform: string;
   windowControls: {
@@ -20,90 +60,127 @@ export interface RjspDesktopApi {
     onMaximizeChange: (cb: (maximized: boolean) => void) => () => void;
   };
   system: {
-    getInitialState?: () => Promise<Partial<ToolboxState> | null>;
-    getLiveTelemetry?: () => Promise<{
-      cpuPercent: number;
-      cpuClockGhz: number;
-      ramUsedGb: number;
-      ramTotalGb: number;
-      diskUsedGb: number;
-      diskTotalGb: number;
-    } | null>;
-    runFullOptimize?: (state: ToolboxState) => Promise<OptimizationSummary | null>;
+    getInitialState?: () => Promise<NativeInitialSnapshot | null>;
+    getLiveTelemetry?: () => Promise<LiveSystemTelemetrySnapshot | null>;
+    syncTraySchedule?: (opts: {
+      minimizeToTray: boolean;
+      scheduledCleanup: string;
+      launchAtStartupMinimized: boolean;
+    }) => Promise<void>;
+    onScheduledCleanup?: (cb: (ts: string) => void) => () => void;
+    runFullOptimize?: (opts: { useRecycleBin: boolean }) => Promise<void>;
+    trimMemory?: () => Promise<{ ok: boolean; trimmedMb?: number }>;
+    killProcess?: (pid: number) => Promise<boolean>;
+    setProcessPriority?: (opts: {
+      pid: number;
+      priority: ProcessPriorityClass;
+    }) => Promise<boolean>;
     toggleStartupItem?: (item: StartupItem) => Promise<boolean>;
-    cleanJunkCategories?: (categories: JunkCategory[]) => Promise<{ cleanedBytes: number; filesRemoved: number } | null>;
-    uninstallProgram?: (program: InstalledProgram, purgeLeftovers: boolean) => Promise<UninstallResult | null>;
+    cleanJunkCategories?: (opts: {
+      paths: string[];
+      useRecycleBin: boolean;
+    }) => Promise<boolean>;
+    rescanJunk?: () => Promise<JunkCategory[] | null>;
+    scanLargeAndDuplicates?: (folders: string[]) => Promise<ScannedFileItem[] | null>;
+    quarantineFilePaths?: (opts: {
+      paths: string[];
+      useRecycleBin: boolean;
+    }) => Promise<boolean>;
+    switchPowerPlan?: (opts: { planId: PowerPlanId; guid: string }) => Promise<boolean>;
+    applyPrivacyTweak?: (opts: { tweakId: string; enabled: boolean }) => Promise<boolean>;
+    removeAppxPackage?: (packageFullName: string) => Promise<boolean>;
+    uninstallProgram?: (opts: {
+      program: InstalledProgram;
+      createRestorePoint: boolean;
+      backupRegistry: boolean;
+      purgeLeftovers: boolean;
+      quarantineToRecycleBin: boolean;
+    }) => Promise<boolean>;
+    restoreBackup?: (backupPath: string) => Promise<boolean>;
+    showToastNotification?: (opts: { title: string; body: string }) => Promise<void>;
   };
 }
 
 declare global {
   interface Window {
-    rjspDesktop?: RjspDesktopApi;
+    rjspDesktop?: DesktopBridgeApi;
   }
 }
 
-const STORAGE_KEY = 'rjsp_toolbox_state_v1';
+const STORAGE_KEY = 'rjsp-toolbox-state-v1.4.0';
 
 export function isNativeElectron(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.rjspDesktop?.isNativeDesktop);
+  return Boolean(typeof window !== 'undefined' && window.rjspDesktop?.isNativeDesktop);
 }
 
 export function loadPersistedState(): ToolboxState {
-  const fallback = createInitialToolboxState();
-  if (typeof window === 'undefined') return fallback;
+  const initial = createInitialToolboxState();
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return fallback;
+    if (!raw) return initial;
     const parsed = JSON.parse(raw) as Partial<ToolboxState>;
     return {
-      metrics: { ...fallback.metrics, ...(parsed.metrics ?? {}) },
-      modules: Array.isArray(parsed.modules) && parsed.modules.length > 0 ? parsed.modules : fallback.modules,
+      ...initial,
+      ...parsed,
+      metrics: { ...initial.metrics, ...(parsed.metrics ?? {}) },
+      baseline: { ...initial.baseline, ...(parsed.baseline ?? {}) },
+      settings: { ...DEFAULT_APP_SETTINGS, ...(parsed.settings ?? {}) },
+      modules: Array.isArray(parsed.modules) && parsed.modules.length > 0 ? parsed.modules : initial.modules,
       startupItems:
         Array.isArray(parsed.startupItems) && parsed.startupItems.length > 0
           ? parsed.startupItems
-          : fallback.startupItems,
+          : initial.startupItems,
       junkCategories:
         Array.isArray(parsed.junkCategories) && parsed.junkCategories.length > 0
           ? parsed.junkCategories
-          : fallback.junkCategories,
+          : initial.junkCategories,
+      scannedFiles:
+        Array.isArray(parsed.scannedFiles) ? parsed.scannedFiles : initial.scannedFiles,
       programs:
-        Array.isArray(parsed.programs) ? parsed.programs : fallback.programs,
-      settings: { ...fallback.settings, ...(parsed.settings ?? {}) },
+        Array.isArray(parsed.programs) ? parsed.programs : initial.programs,
+      powerPlans:
+        Array.isArray(parsed.powerPlans) && parsed.powerPlans.length > 0
+          ? parsed.powerPlans
+          : initial.powerPlans,
+      privacyTweaks:
+        Array.isArray(parsed.privacyTweaks) && parsed.privacyTweaks.length > 0
+          ? parsed.privacyTweaks
+          : initial.privacyTweaks,
+      appxPackages:
+        Array.isArray(parsed.appxPackages) ? parsed.appxPackages : initial.appxPackages,
+      backups: Array.isArray(parsed.backups) ? parsed.backups : initial.backups,
     };
   } catch {
-    return fallback;
+    return initial;
   }
 }
 
 export function savePersistedState(state: ToolboxState): void {
-  if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
-    // Ignore storage quota errors gracefully
+    // Ignore storage quota errors
   }
-}
-
-export function saveSettingsOnly(settings: AppSettings): void {
-  const current = loadPersistedState();
-  savePersistedState({ ...current, settings });
 }
 
 export async function minimizeAppWindow(): Promise<void> {
-  if (window.rjspDesktop?.windowControls) {
-    await window.rjspDesktop.windowControls.minimize();
-  }
+  await window.rjspDesktop?.windowControls.minimize();
 }
 
-export async function toggleMaximizeAppWindow(): Promise<boolean | null> {
-  if (window.rjspDesktop?.windowControls) {
-    return await window.rjspDesktop.windowControls.toggleMaximize();
-  }
-  return null;
+export async function toggleMaximizeAppWindow(): Promise<boolean | undefined> {
+  return await window.rjspDesktop?.windowControls.toggleMaximize();
 }
 
 export async function closeAppWindow(): Promise<void> {
-  if (window.rjspDesktop?.windowControls) {
-    await window.rjspDesktop.windowControls.close();
+  await window.rjspDesktop?.windowControls.close();
+}
+
+export function extractSelectedJunkPaths(categories: JunkCategory[]): string[] {
+  const paths: string[] = [];
+  for (const cat of categories) {
+    if (cat.selected && cat.sizeBytes > 0) {
+      paths.push(...cat.paths);
+    }
   }
+  return paths;
 }

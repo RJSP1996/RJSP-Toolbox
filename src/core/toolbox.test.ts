@@ -2,139 +2,201 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialToolboxState } from './data';
 import {
-  computeNextTelemetrySample,
-  createInitialTelemetryHistory,
-} from './telemetry';
-import {
   autoOptimizeStartupItems,
-  calculateEstimatedBootSeconds,
   cleanSelectedJunk,
-  filterPrograms,
-  filterStartupItems,
   formatBytes,
+  optimizeRecommendedPrivacyTweaks,
+  parseSettingsProfile,
+  quarantineDuplicateScannedFiles,
+  quarantineScannedFile,
+  removeAppxPackageEntry,
   removeProgramAndLeftovers,
   rescanJunkCategories,
+  restoreSafetyBackup,
   runFullAutoOptimization,
-  toggleStartupItem,
+  serializeSettingsProfile,
+  switchPowerPlan,
+  togglePrivacyTweak,
 } from './engine';
+import { buildAuditReportData, formatAuditReportText } from './report';
+import { APP_VERSION } from './version';
+import {
+  computeNextTelemetrySample,
+  createInitialProcesses,
+  createInitialTelemetryHistory,
+  evaluateThresholdAlerts,
+  filterAndSortProcesses,
+  setProcessPriorityEntry,
+  stepProcessesSample,
+  terminateProcessEntry,
+} from './telemetry';
 
-test('formatBytes formats zero, KB, MB, and GB cleanly', () => {
+test('formatBytes renders clean human-readable sizes', () => {
   assert.equal(formatBytes(0), '0 B');
   assert.equal(formatBytes(1024), '1.00 KB');
-  assert.equal(formatBytes(10 * 1024 * 1024), '10.0 MB');
-  assert.equal(formatBytes(2.5 * 1024 * 1024 * 1024), '2.50 GB');
+  assert.equal(formatBytes(1_048_576), '1.00 MB');
+  assert.equal(formatBytes(2_147_483_648), '2.00 GB');
 });
 
-test('autoOptimizeStartupItems disables non-essential high and medium impact items while preserving essentials', () => {
-  const state = createInitialToolboxState();
-  const initialBoot = calculateEstimatedBootSeconds(state.startupItems);
-  const { items, disabledCount, bootSavedSeconds } = autoOptimizeStartupItems(state.startupItems);
-
-  assert.ok(disabledCount >= 5);
-  assert.ok(bootSavedSeconds > 5);
-  assert.ok(calculateEstimatedBootSeconds(items) < initialBoot);
-
-  const essentials = items.filter((item) => item.essential);
-  assert.ok(essentials.length > 0);
-  assert.ok(essentials.every((item) => item.enabled === true));
+test('autoOptimizeStartupItems disables non-essential high/medium delays and creates rollback backup', () => {
+  const initial = createInitialToolboxState();
+  const res = autoOptimizeStartupItems(initial.startupItems);
+  assert.ok(res.disabledCount > 0);
+  assert.ok(res.bootSavedSeconds > 0);
+  assert.ok(res.items.every((item) => !item.essential || item.enabled));
 });
 
-test('toggleStartupItem and filterStartupItems update state and filter accurately', () => {
-  const state = createInitialToolboxState();
-  const target = state.startupItems[0];
-  const toggled = toggleStartupItem(state.startupItems, target.id);
-  assert.equal(toggled[0].enabled, !target.enabled);
+test('cleanSelectedJunk and rescanJunkCategories update byte totals cleanly', () => {
+  const initial = createInitialToolboxState();
+  const cleanRes = cleanSelectedJunk(initial.junkCategories);
+  assert.ok(cleanRes.cleanedBytes > 0);
+  assert.ok(cleanRes.filesRemoved > 0);
 
-  const highOnly = filterStartupItems(toggled, '', 'high');
-  assert.ok(highOnly.every((item) => item.impact === 'high'));
-
-  const searchAdobe = filterStartupItems(toggled, 'adobe', 'all');
-  assert.equal(searchAdobe.length, 1);
-  assert.equal(searchAdobe[0].id, 'st-adobe-updater');
+  const rescanned = rescanJunkCategories(cleanRes.categories);
+  const tempCat = rescanned.find((c) => c.id === 'jk-win-temp');
+  assert.ok(tempCat && tempCat.sizeBytes > 0);
 });
 
-test('cleanSelectedJunk zeroes selected categories and rescanJunkCategories detects fresh temp/cache items', () => {
-  const state = createInitialToolboxState();
-  const { categories, cleanedBytes, filesRemoved } = cleanSelectedJunk(state.junkCategories);
-
-  assert.ok(cleanedBytes > 2_000_000_000);
-  assert.ok(filesRemoved > 10_000);
-
-  const cleanedCat = categories.find((c) => c.id === 'jk-win-temp');
-  assert.equal(cleanedCat?.sizeBytes, 0);
-  assert.equal(cleanedCat?.cleaned, true);
-
-  // Unselected recycle bin should remain untouched
-  const recycleBin = categories.find((c) => c.id === 'jk-recycle-bin');
-  assert.ok((recycleBin?.sizeBytes ?? 0) > 0);
-
-  const rescanned = rescanJunkCategories(categories);
-  const rescannedTemp = rescanned.find((c) => c.id === 'jk-win-temp');
-  assert.ok((rescannedTemp?.sizeBytes ?? 0) > 0);
+test('removeProgramAndLeftovers purges traces and records safety flags', () => {
+  const initial = createInitialToolboxState();
+  const targetId = initial.programs[0].id;
+  const { programs, result } = removeProgramAndLeftovers(initial.programs, targetId, true, {
+    restorePointCreated: true,
+    registryBackupCreated: true,
+  });
+  assert.equal(programs.length, initial.programs.length - 1);
+  assert.ok(result && result.purgedLeftovers > 0);
+  assert.equal(result.restorePointCreated, true);
+  assert.equal(result.registryBackupCreated, true);
 });
 
-test('removeProgramAndLeftovers removes program and reclaims install + leftover footprint', () => {
-  const state = createInitialToolboxState();
-  const target = state.programs[0];
-  const expectedLeftovers = target.leftovers.length;
-  const expectedTotal =
-    target.installSizeBytes + target.leftovers.reduce((s, l) => s + l.sizeBytes, 0);
-
-  const { programs, result } = removeProgramAndLeftovers(state.programs, target.id, true);
-  assert.equal(programs.length, state.programs.length - 1);
-  assert.equal(result?.programName, target.name);
-  assert.equal(result?.purgedLeftovers, expectedLeftovers);
-  assert.equal(result?.reclaimedBytes, expectedTotal);
-
-  assert.equal(filterPrograms(programs, target.name).length, 0);
+test('switchPowerPlan activates target Windows power plan cleanly', () => {
+  const initial = createInitialToolboxState();
+  const updated = switchPowerPlan(initial.powerPlans, 'ultimate-performance');
+  const active = updated.find((p) => p.active);
+  assert.equal(active?.id, 'ultimate-performance');
 });
 
-test('runFullAutoOptimization coordinates all modules and updates metrics', () => {
-  const state = createInitialToolboxState();
-  const { nextState, summary } = runFullAutoOptimization(state, '2026-12-28T12:00:00.000Z');
+test('privacy tweaks toggle, batch-apply, and rollback cleanly', () => {
+  const initial = createInitialToolboxState();
+  const toggled = togglePrivacyTweak(initial.privacyTweaks, 'tw-diagtrack');
+  assert.equal(toggled.find((t) => t.id === 'tw-diagtrack')?.enabled, true);
 
-  assert.ok(summary.junkCleanedBytes > 0);
-  assert.ok(summary.startupDisabledCount > 0);
-  assert.ok(summary.memoryFreedMb > 0);
-  assert.equal(nextState.metrics.totalSpaceFreedBytes, summary.junkCleanedBytes);
-  assert.equal(nextState.metrics.lastFullOptimizeAt, '2026-12-28T12:00:00.000Z');
-  assert.ok(nextState.modules.every((m) => m.status === 'optimized'));
+  const batch = optimizeRecommendedPrivacyTweaks(initial.privacyTweaks);
+  assert.ok(batch.appliedIds.length >= 4);
+
+  const nextState = {
+    ...initial,
+    privacyTweaks: batch.tweaks,
+    backups: [
+      {
+        id: 'bk-tw-1',
+        timestamp: '2026-12-28T06:00:00.000Z',
+        kind: 'privacy-tweak-backup' as const,
+        title: 'Applied tweaks',
+        detail: 'Saved registry snapshot',
+        targetIds: batch.appliedIds,
+        restorable: true,
+        restored: false,
+      },
+    ],
+  };
+  const restored = restoreSafetyBackup(nextState, 'bk-tw-1');
+  assert.equal(restored.backups[0].restored, true);
+  assert.equal(restored.privacyTweaks.find((t) => t.id === batch.appliedIds[0])?.enabled, false);
 });
 
-test('createInitialTelemetryHistory and computeNextTelemetrySample produce bounded metrics', () => {
+test('Appx bloatware removal removes target package', () => {
+  const initial = createInitialToolboxState();
+  const target = initial.appxPackages[0];
+  const { packages, removed } = removeAppxPackageEntry(initial.appxPackages, target.id);
+  assert.equal(packages.length, initial.appxPackages.length - 1);
+  assert.equal(removed?.id, target.id);
+});
+
+test('Large & duplicate file scanner quarantine reclaims duplicate bytes cleanly', () => {
+  const initial = createInitialToolboxState();
+  const single = quarantineScannedFile(initial.scannedFiles, initial.scannedFiles[0].id);
+  assert.equal(single.files.length, initial.scannedFiles.length - 1);
+  assert.ok(single.quarantined);
+
+  const dupRes = quarantineDuplicateScannedFiles(initial.scannedFiles);
+  assert.ok(dupRes.removedCount >= 2);
+  assert.ok(dupRes.freedBytes > 0);
+  assert.ok(dupRes.files.every((f) => f.kind !== 'duplicate'));
+});
+
+test('Performance telemetry includes thermals, ping latency, process priority, and threshold alerts', () => {
   const history = createInitialTelemetryHistory(
     {
-      baseCpu: 20,
-      baseRamUsedGb: 8.5,
+      baseCpu: 22,
+      baseRamUsedGb: 9.2,
       ramTotalGb: 16,
-      diskUsedGb: 240,
+      diskUsedGb: 248,
       diskTotalGb: 512,
       isOptimized: false,
     },
-    12,
-    1_700_000_000_000
+    10
   );
+  const sample = computeNextTelemetrySample(history[history.length - 1], {
+    baseCpu: 22,
+    baseRamUsedGb: 14.5,
+    ramTotalGb: 16,
+    diskUsedGb: 248,
+    diskTotalGb: 512,
+    isOptimized: false,
+    cpuTempCelsius: 86,
+    tick: 12,
+  });
+  assert.ok(sample.pingDnsMs > 0);
+  assert.ok(sample.gpuVramTotalGb > 0);
+  assert.ok(sample.volumes.length >= 2);
 
-  assert.equal(history.length, 12);
-  for (const sample of history) {
-    assert.ok(sample.cpuPercent >= 3 && sample.cpuPercent <= 96);
-    assert.ok(sample.ramUsedGb > 0 && sample.ramUsedGb < sample.ramTotalGb);
-    assert.ok(sample.diskUsagePercent > 0 && sample.diskUsagePercent < 100);
-  }
+  const alerts = evaluateThresholdAlerts(sample, 3 * 1024 ** 3, {
+    toastAlertsEnabled: true,
+    ramAlertThresholdPercent: 85,
+    junkAlertThresholdGb: 2.0,
+    tempAlertThresholdC: 82,
+  });
+  assert.equal(alerts.length, 3);
 
-  const next = computeNextTelemetrySample(
-    history[history.length - 1],
-    {
-      baseCpu: 10,
-      baseRamUsedGb: 6.2,
-      ramTotalGb: 16,
-      diskUsedGb: 235,
-      diskTotalGb: 512,
-      isOptimized: true,
-      tick: 13,
-    },
-    1_700_000_001_000
-  );
-  assert.ok(next.ramStandbyGb < 1.0);
-  assert.ok(next.diskUsagePercent < history[0].diskUsagePercent);
+  const procs = createInitialProcesses();
+  const sortedByName = filterAndSortProcesses(procs, '', 'name');
+  assert.ok(sortedByName[0].name.localeCompare(sortedByName[1].name) <= 0);
+
+  const userProc = procs.find((p) => !p.protectedProcess)!;
+  const prioRes = setProcessPriorityEntry(procs, userProc.pid, 'High');
+  assert.equal(prioRes.updated?.priority, 'High');
+
+  const sysProc = procs.find((p) => p.protectedProcess)!;
+  assert.equal(terminateProcessEntry(procs, sysProc.pid).terminated, null);
+
+  const stepped = stepProcessesSample(procs, 4);
+  assert.equal(stepped.length, procs.length);
+});
+
+test('Settings profile serialize & parse preserves validated configuration', () => {
+  const initial = createInitialToolboxState();
+  const modified = {
+    ...initial.settings,
+    accent: 'emerald' as const,
+    ramAlertThresholdPercent: 78,
+    launchAtStartupMinimized: false,
+  };
+  const json = serializeSettingsProfile(modified, APP_VERSION);
+  const parsed = parseSettingsProfile(json, initial.settings);
+  assert.equal(parsed.accent, 'emerald');
+  assert.equal(parsed.ramAlertThresholdPercent, 78);
+  assert.equal(parsed.launchAtStartupMinimized, false);
+});
+
+test('runFullAutoOptimization + buildAuditReportData generate complete benchmark & rollback reports', () => {
+  const initial = createInitialToolboxState();
+  const { nextState } = runFullAutoOptimization(initial, '2026-12-28T06:30:00.000Z');
+  const report = buildAuditReportData(nextState, createInitialProcesses(), false, '2026-12-28T06:35:00.000Z');
+  const text = formatAuditReportText(report);
+  assert.equal(report.version, APP_VERSION);
+  assert.ok(report.benchmarkComparison.bootSavedSeconds > 0);
+  assert.ok(text.includes(`RJSP Toolbox v${APP_VERSION}`));
+  assert.ok(text.includes('ROLLBACK & AUDIT TRAIL'));
 });

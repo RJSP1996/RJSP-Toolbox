@@ -1,178 +1,217 @@
-import { app, BrowserWindow, ipcMain, screen } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  nativeImage,
+  Notification,
+  screen,
+  Tray,
+} from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { PowerPlanId, StartupItem } from '../src/core/types';
+import type { ProcessPriorityClass } from '../src/core/telemetry';
 import {
-  cleanSafeTempDirectory,
-  readLiveTelemetrySample,
-  readNativeSystemSnapshot,
-  runWindowsOptimizationTasks,
-} from './windowsBackend.js';
+  applyPrivacyTweakWindows,
+  collectLiveTelemetry,
+  getInitialNativeSnapshot,
+  killProcessWindows,
+  quarantinePathsWindows,
+  removeAppxPackageWindows,
+  scanLargeAndDuplicateFilesNative,
+  scanLiveJunkCategories,
+  setProcessPriorityWindows,
+  switchPowerPlanWindows,
+  syncWindowsLoginStartup,
+  toggleStartupRegistryWindows,
+  trimStandbyMemoryWindows,
+  uninstallProgramWindows,
+} from './windowsBackend';
 
-interface WindowBoundsState {
-  width: number;
-  height: number;
+interface WindowBounds {
   x?: number;
   y?: number;
-  isMaximized?: boolean;
+  width: number;
+  height: number;
+  maximized?: boolean;
 }
-
-const DEFAULT_WIDTH = 1240;
-const DEFAULT_HEIGHT = 780;
-const MIN_WIDTH = 960;
-const MIN_HEIGHT = 640;
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
+let minimizeToTrayEnabled = true;
+let scheduledTimer: NodeJS.Timeout | null = null;
 
-function getWindowStatePath(): string {
-  return path.join(app.getPath('userData'), 'window-state.json');
-}
-
-function clampBoundsToVisibleMonitor(bounds: WindowBoundsState): WindowBoundsState {
-  const displays = screen.getAllDisplays();
-  if (displays.length === 0) {
-    return { width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
-  }
-
-  const width = Math.max(MIN_WIDTH, Math.min(bounds.width || DEFAULT_WIDTH, 2560));
-  const height = Math.max(MIN_HEIGHT, Math.min(bounds.height || DEFAULT_HEIGHT, 1600));
-
-  if (typeof bounds.x === 'number' && typeof bounds.y === 'number') {
-    const matching = screen.getDisplayMatching({
-      x: bounds.x,
-      y: bounds.y,
-      width,
-      height,
-    });
-    const workArea = matching.workArea;
-    const isVisible =
-      bounds.x + 120 > workArea.x &&
-      bounds.x < workArea.x + workArea.width - 120 &&
-      bounds.y + 80 > workArea.y &&
-      bounds.y < workArea.y + workArea.height - 80;
-
-    if (isVisible) {
-      return {
-        width: Math.min(width, workArea.width),
-        height: Math.min(height, workArea.height),
-        x: bounds.x,
-        y: bounds.y,
-        isMaximized: bounds.isMaximized,
-      };
+function resolveIconPath(ext: 'ico' | 'png'): string {
+  const candidates = [
+    path.join(process.resourcesPath || '', `icon.${ext}`),
+    path.join(__dirname, '..', 'build', `icon.${ext}`),
+    path.join(app.getAppPath(), 'build', `icon.${ext}`),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
     }
   }
-
-  const primary = screen.getPrimaryDisplay().workArea;
-  const safeW = Math.min(width, primary.width - 40);
-  const safeH = Math.min(height, primary.height - 40);
-  return {
-    width: safeW,
-    height: safeH,
-    x: primary.x + Math.round((primary.width - safeW) / 2),
-    y: primary.y + Math.round((primary.height - safeH) / 2),
-    isMaximized: bounds.isMaximized,
-  };
+  return candidates[1];
 }
 
-function loadWindowBounds(): WindowBoundsState {
+function getBoundsFile(): string {
+  return path.join(app.getPath('userData'), 'window-bounds.json');
+}
+
+function loadSafeWindowBounds(): WindowBounds {
+  const primaryDisplay = screen.getPrimaryDisplay();
+  const work = primaryDisplay.workArea;
+  const fallback: WindowBounds = {
+    width: Math.min(1280, Math.max(960, Math.round(work.width * 0.82))),
+    height: Math.min(840, Math.max(660, Math.round(work.height * 0.84))),
+    maximized: false,
+  };
+
   try {
-    const raw = fs.readFileSync(getWindowStatePath(), 'utf-8');
-    return clampBoundsToVisibleMonitor(JSON.parse(raw) as WindowBoundsState);
+    const file = getBoundsFile();
+    if (!fs.existsSync(file)) return fallback;
+    const saved = JSON.parse(fs.readFileSync(file, 'utf-8')) as WindowBounds;
+    if (typeof saved.width !== 'number' || typeof saved.height !== 'number') {
+      return fallback;
+    }
+
+    const width = Math.max(920, Math.min(saved.width, work.width));
+    const height = Math.max(640, Math.min(saved.height, work.height));
+
+    if (typeof saved.x === 'number' && typeof saved.y === 'number') {
+      const targetDisplay = screen.getDisplayMatching({
+        x: saved.x,
+        y: saved.y,
+        width,
+        height,
+      });
+      const area = targetDisplay.workArea;
+      const inBoundsX = saved.x >= area.x - 40 && saved.x + 180 <= area.x + area.width;
+      const inBoundsY = saved.y >= area.y - 20 && saved.y + 120 <= area.y + area.height;
+      if (inBoundsX && inBoundsY) {
+        return { x: saved.x, y: saved.y, width, height, maximized: saved.maximized };
+      }
+    }
+    return { width, height, maximized: saved.maximized };
   } catch {
-    return clampBoundsToVisibleMonitor({ width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT });
+    return fallback;
   }
 }
 
 function saveWindowBounds(win: BrowserWindow): void {
   try {
-    const isMaximized = win.isMaximized();
-    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
-    const payload: WindowBoundsState = {
-      width: bounds.width,
-      height: bounds.height,
-      x: bounds.x,
-      y: bounds.y,
-      isMaximized,
-    };
-    fs.writeFileSync(getWindowStatePath(), JSON.stringify(payload, null, 2), 'utf-8');
+    const maximized = win.isMaximized();
+    const bounds = maximized ? win.getNormalBounds() : win.getBounds();
+    fs.writeFileSync(
+      getBoundsFile(),
+      JSON.stringify({ ...bounds, maximized }, null, 2),
+      'utf-8'
+    );
   } catch {
-    // Ignore disk write errors on shutdown
+    // Ignore persistence errors
   }
 }
 
-function resolveAppIconPath(): string {
-  const candidates = [
-    path.join(app.getAppPath(), 'build', 'icon.ico'),
-    path.join(app.getAppPath(), 'build', 'icon.png'),
-    path.join(process.resourcesPath ?? '', 'icon.ico'),
-    path.join(app.getAppPath(), 'public', 'icon.png'),
-  ];
-  for (const candidate of candidates) {
-    if (candidate && fs.existsSync(candidate)) return candidate;
-  }
-  return '';
+function setupTray(): void {
+  if (tray) return;
+  const pngPath = resolveIconPath('png');
+  const icon = nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('RJSP Toolbox · Automated System Optimizer');
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Open RJSP Toolbox',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      },
+    },
+    {
+      label: 'Quick Trim Memory',
+      click: () => {
+        void trimStandbyMemoryWindows();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit RJSP Toolbox',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on('double-click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
 }
 
-function createMainWindow(): void {
-  const bounds = loadWindowBounds();
-  const iconPath = resolveAppIconPath();
+function createWindow(): void {
+  const startMinimized = process.argv.includes('--minimized-tray');
+  const bounds = loadSafeWindowBounds();
+  const iconPath = resolveIconPath(process.platform === 'win32' ? 'ico' : 'png');
 
   mainWindow = new BrowserWindow({
-    title: 'RJSP Toolbox',
-    width: bounds.width,
-    height: bounds.height,
     x: bounds.x,
     y: bounds.y,
-    minWidth: MIN_WIDTH,
-    minHeight: MIN_HEIGHT,
+    width: bounds.width,
+    height: bounds.height,
+    minWidth: 920,
+    minHeight: 640,
     frame: false,
-    backgroundColor: '#16171A',
     show: false,
-    icon: iconPath || undefined,
+    backgroundColor: '#16171A',
+    icon: iconPath,
+    title: 'RJSP Toolbox',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      devTools: !app.isPackaged,
     },
   });
 
+  if (bounds.maximized) {
+    mainWindow.maximize();
+  }
+
+  const indexHtml = path.join(__dirname, '..', 'dist', 'index.html');
+  void mainWindow.loadFile(indexHtml);
+
   mainWindow.once('ready-to-show', () => {
-    if (!mainWindow) return;
-    if (bounds.isMaximized) {
-      mainWindow.maximize();
+    if (!startMinimized) {
+      mainWindow?.show();
     }
-    mainWindow.show();
   });
 
   mainWindow.on('maximize', () => {
-    mainWindow?.webContents.send('rjsp:window-maximized-changed', true);
+    mainWindow?.webContents.send('window:maximize-changed', true);
   });
-
   mainWindow.on('unmaximize', () => {
-    mainWindow?.webContents.send('rjsp:window-maximized-changed', false);
+    mainWindow?.webContents.send('window:maximize-changed', false);
   });
-
-  mainWindow.on('close', () => {
-    if (mainWindow) {
-      saveWindowBounds(mainWindow);
+  mainWindow.on('resize', () => {
+    if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow);
+  });
+  mainWindow.on('move', () => {
+    if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow);
+  });
+  mainWindow.on('close', (e) => {
+    if (mainWindow) saveWindowBounds(mainWindow);
+    if (!isQuitting && minimizeToTrayEnabled) {
+      e.preventDefault();
+      mainWindow?.hide();
     }
   });
-
-  mainWindow.on('closed', () => {
-    mainWindow = null;
-  });
-
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-  if (devServerUrl) {
-    void mainWindow.loadURL(devServerUrl);
-  } else {
-    void mainWindow.loadFile(path.join(app.getAppPath(), 'dist', 'index.html'));
-  }
 }
 
-const gotSingleInstanceLock = app.requestSingleInstanceLock();
-if (!gotSingleInstanceLock) {
+const gotSingleLock = app.requestSingleInstanceLock();
+if (!gotSingleLock) {
   app.quit();
 } else {
   app.setAppUserModelId('com.rjsp.toolbox');
@@ -180,84 +219,127 @@ if (!gotSingleInstanceLock) {
   app.on('second-instance', () => {
     if (mainWindow) {
       if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
       mainWindow.focus();
     }
   });
 
-  app.whenReady().then(() => {
-    ipcMain.handle('rjsp:window-minimize', () => {
+  void app.whenReady().then(() => {
+    setupTray();
+    createWindow();
+
+    // Window control IPC
+    ipcMain.handle('window:minimize', () => {
       mainWindow?.minimize();
     });
-
-    ipcMain.handle('rjsp:window-toggle-maximize', () => {
+    ipcMain.handle('window:toggle-maximize', () => {
       if (!mainWindow) return false;
-      if (mainWindow.isMaximized()) {
-        mainWindow.unmaximize();
-        return false;
+      if (mainWindow.isMaximized()) mainWindow.unmaximize();
+      else mainWindow.maximize();
+      return mainWindow.isMaximized();
+    });
+    ipcMain.handle('window:close', () => {
+      if (minimizeToTrayEnabled && !isQuitting) {
+        mainWindow?.hide();
+      } else {
+        isQuitting = true;
+        mainWindow?.close();
       }
-      mainWindow.maximize();
-      return true;
     });
+    ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
 
-    ipcMain.handle('rjsp:window-close', () => {
-      mainWindow?.close();
+    // Native Windows automation IPC
+    ipcMain.handle('sys:initial-state', async () => getInitialNativeSnapshot());
+    ipcMain.handle('sys:live-telemetry', async () => collectLiveTelemetry());
+    ipcMain.handle(
+      'sys:sync-tray-schedule',
+      async (
+        _ev,
+        opts: { minimizeToTray: boolean; scheduledCleanup: string; launchAtStartupMinimized: boolean }
+      ) => {
+        minimizeToTrayEnabled = opts.minimizeToTray;
+        await syncWindowsLoginStartup(opts.launchAtStartupMinimized);
+
+        if (scheduledTimer) {
+          clearInterval(scheduledTimer);
+          scheduledTimer = null;
+        }
+        const cadenceMs =
+          opts.scheduledCleanup === '6h'
+            ? 6 * 3600 * 1000
+            : opts.scheduledCleanup === 'daily'
+              ? 24 * 3600 * 1000
+              : 0;
+        if (cadenceMs > 0) {
+          scheduledTimer = setInterval(async () => {
+            await quarantinePathsWindows(['%TEMP%'], true);
+            await trimStandbyMemoryWindows();
+            mainWindow?.webContents.send('sys:scheduled-cleanup-done', new Date().toISOString());
+          }, cadenceMs);
+        }
+      }
+    );
+
+    ipcMain.handle('sys:run-full-optimize', async (_ev, opts: { useRecycleBin: boolean }) => {
+      await quarantinePathsWindows(['%TEMP%'], opts.useRecycleBin);
+      await trimStandbyMemoryWindows();
     });
-
-    ipcMain.handle('rjsp:window-is-maximized', () => {
-      return mainWindow?.isMaximized() ?? false;
-    });
-
-    ipcMain.handle('rjsp:system-get-state', async () => {
-      const snap = await readNativeSystemSnapshot();
-      return {
-        metrics: {
-          memoryTotalGb: snap.memoryTotalGb,
-          memoryUsedGb: snap.memoryUsedGb,
-        },
-      };
-    });
-
-    ipcMain.handle('rjsp:system-live-telemetry', async () => {
-      return await readLiveTelemetrySample();
-    });
-
-    ipcMain.handle('rjsp:system-run-optimize', async () => {
-      const [cleanResult] = await Promise.all([
-        cleanSafeTempDirectory(),
-        runWindowsOptimizationTasks(),
-      ]);
-      return {
-        junkCleanedBytes: cleanResult.cleanedBytes,
-        filesRemoved: cleanResult.filesRemoved,
-        startupDisabledCount: 0,
-        bootSavedSeconds: 0,
-        memoryFreedMb: 512,
-      };
-    });
-
-    ipcMain.handle('rjsp:system-clean-junk', async () => {
-      return await cleanSafeTempDirectory();
-    });
-
-    ipcMain.handle('rjsp:system-toggle-startup', async () => {
-      return true;
-    });
-
-    ipcMain.handle('rjsp:system-uninstall-program', async () => {
-      return null;
-    });
-
-    createMainWindow();
-
-    app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) {
-        createMainWindow();
+    ipcMain.handle('sys:trim-memory', async () => trimStandbyMemoryWindows());
+    ipcMain.handle('sys:kill-process', async (_ev, pid: number) => killProcessWindows(pid));
+    ipcMain.handle(
+      'sys:set-process-priority',
+      async (_ev, opts: { pid: number; priority: ProcessPriorityClass }) =>
+        setProcessPriorityWindows(opts.pid, opts.priority)
+    );
+    ipcMain.handle('sys:toggle-startup', async (_ev, item: StartupItem) =>
+      toggleStartupRegistryWindows(item)
+    );
+    ipcMain.handle(
+      'sys:clean-junk',
+      async (_ev, opts: { paths: string[]; useRecycleBin: boolean }) =>
+        quarantinePathsWindows(opts.paths, opts.useRecycleBin)
+    );
+    ipcMain.handle('sys:rescan-junk', async () => scanLiveJunkCategories());
+    ipcMain.handle('sys:scan-large-duplicates', async (_ev, folders: string[]) =>
+      scanLargeAndDuplicateFilesNative(folders)
+    );
+    ipcMain.handle(
+      'sys:quarantine-paths',
+      async (_ev, opts: { paths: string[]; useRecycleBin: boolean }) =>
+        quarantinePathsWindows(opts.paths, opts.useRecycleBin)
+    );
+    ipcMain.handle(
+      'sys:switch-power-plan',
+      async (_ev, opts: { planId: PowerPlanId; guid: string }) =>
+        switchPowerPlanWindows(opts.planId, opts.guid)
+    );
+    ipcMain.handle(
+      'sys:apply-privacy-tweak',
+      async (_ev, opts: { tweakId: string; enabled: boolean }) =>
+        applyPrivacyTweakWindows(opts.tweakId, opts.enabled)
+    );
+    ipcMain.handle('sys:remove-appx', async (_ev, packageFullName: string) =>
+      removeAppxPackageWindows(packageFullName)
+    );
+    ipcMain.handle('sys:uninstall-program', async (_ev, opts) => uninstallProgramWindows(opts));
+    ipcMain.handle('sys:toast', async (_ev, opts: { title: string; body: string }) => {
+      if (Notification.isSupported()) {
+        new Notification({
+          title: opts.title,
+          body: opts.body,
+          icon: resolveIconPath('png'),
+        }).show();
       }
     });
   });
 
+  app.on('before-quit', () => {
+    isQuitting = true;
+    if (scheduledTimer) clearInterval(scheduledTimer);
+  });
+
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
+    if (process.platform !== 'darwin' && !minimizeToTrayEnabled) {
       app.quit();
     }
   });

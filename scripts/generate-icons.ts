@@ -1,33 +1,19 @@
-/**
- * Generates crisp, anti-aliased multi-resolution PNG icons (16..256)
- * and a valid Windows multi-image .ICO file with alpha transparency.
- * Uses pure Node zlib + CRC32 so zero native image bindings are required.
- */
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-const SIZES = [16, 24, 32, 48, 64, 128, 256] as const;
-
-// CRC32 table for PNG chunks
-const crcTable = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
+const SIZES = [16, 24, 32, 48, 64, 128, 256];
 
 function crc32(buf: Buffer): number {
-  let c = 0xffffffff;
+  let crc = 0xffffffff;
   for (let i = 0; i < buf.length; i++) {
-    c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) {
+      const mask = -(crc & 1);
+      crc = (crc >>> 1) ^ (0xedb88320 & mask);
+    }
   }
-  return (c ^ 0xffffffff) >>> 0;
+  return (crc ^ 0xffffffff) >>> 0;
 }
 
 function pngChunk(type: string, data: Buffer): Buffer {
@@ -40,9 +26,8 @@ function pngChunk(type: string, data: Buffer): Buffer {
   return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
 }
 
-function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
+function encodeRgbaToPng(width: number, height: number, rgba: Uint8Array): Buffer {
   const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
@@ -55,11 +40,10 @@ function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
   const stride = width * 4 + 1;
   const raw = Buffer.alloc(stride * height);
   for (let y = 0; y < height; y++) {
-    const rowStart = y * stride;
-    raw[rowStart] = 0; // filter None
-    raw.set(rgba.subarray(y * width * 4, (y + 1) * width * 4), rowStart + 1);
+    raw[y * stride] = 0; // filter None
+    const srcOffset = y * width * 4;
+    raw.set(rgba.subarray(srcOffset, srcOffset + width * 4), y * stride + 1);
   }
-
   const compressed = zlib.deflateSync(raw, { level: 9 });
   return Buffer.concat([
     signature,
@@ -69,185 +53,182 @@ function encodePng(width: number, height: number, rgba: Uint8Array): Buffer {
   ]);
 }
 
-function encodeIco(images: { size: number; png: Buffer }[]): Buffer {
-  const header = Buffer.alloc(6);
-  header.writeUInt16LE(0, 0); // reserved
-  header.writeUInt16LE(1, 2); // type: 1 = icon
-  header.writeUInt16LE(images.length, 4);
-
-  const dirSize = 16 * images.length;
-  let offset = 6 + dirSize;
-  const entries: Buffer[] = [];
-  const payloads: Buffer[] = [];
-
-  for (const img of images) {
-    const entry = Buffer.alloc(16);
-    entry[0] = img.size >= 256 ? 0 : img.size;
-    entry[1] = img.size >= 256 ? 0 : img.size;
-    entry[2] = 0; // palette colors
-    entry[3] = 0; // reserved
-    entry.writeUInt16LE(1, 4); // color planes
-    entry.writeUInt16LE(32, 6); // bpp
-    entry.writeUInt32LE(img.png.length, 8);
-    entry.writeUInt32LE(offset, 12);
-    entries.push(entry);
-    payloads.push(img.png);
-    offset += img.png.length;
-  }
-
-  return Buffer.concat([header, ...entries, ...payloads]);
-}
-
-function sdRoundedBox(px: number, py: number, bx: number, by: number, r: number): number {
-  const qx = Math.abs(px) - bx + r;
-  const qy = Math.abs(py) - by + r;
-  const out = Math.hypot(Math.max(qx, 0), Math.max(qy, 0));
-  const inside = Math.min(Math.max(qx, qy), 0);
-  return out + inside - r;
-}
-
-function sdHexagon(px: number, py: number, r: number): number {
-  // Regular flat-top / pointy-top hexagon SDF
-  const kx = -0.866025404;
-  const ky = 0.5;
-  const kz = 0.577350269;
-  let x = Math.abs(px);
-  let y = Math.abs(py);
-  const dot = 2.0 * Math.min(kx * x + ky * y, 0.0);
-  x -= dot * kx;
-  y -= dot * ky;
-  x -= Math.min(Math.max(x, -kz * r), kz * r);
-  y -= r;
-  return Math.hypot(x, y) * Math.sign(y);
-}
-
-function sdSegment(px: number, py: number, ax: number, ay: number, bx: number, by: number): number {
-  const pax = px - ax;
-  const pay = py - ay;
-  const bax = bx - ax;
-  const bay = by - ay;
-  const h = Math.min(1, Math.max(0, (pax * bax + pay * bay) / (bax * bax + bay * bay)));
-  return Math.hypot(pax - bax * h, pay - bay * h);
-}
-
-function pointInTriangle(
+function distanceToSegment(
   px: number,
   py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-  cx: number,
-  cy: number
-): boolean {
-  const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
-  const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
-  const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
-  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
-  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
-  return !(hasNeg && hasPos);
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
 
-function sampleIconPixel(nx: number, ny: number): [number, number, number, number] {
-  // Normalized coordinates [-1, 1]
-  // Slight padding (0.86 half-width) for crisp taskbar & desktop spacing
-  const boxDist = sdRoundedBox(nx, ny, 0.86, 0.86, 0.36);
-  if (boxDist > 0.015) {
-    return [0, 0, 0, 0];
-  }
-
-  // Base charcoal tile gradient (#2A2E36 top -> #1A1C21 bottom)
-  const gradT = Math.min(1, Math.max(0, (ny + 0.86) / 1.72));
-  let r = 42 - gradT * 16;
-  let g = 46 - gradT * 17;
-  let b = 54 - gradT * 19;
-  let a = 255;
-
-  // Soft outer rim stroke (#484F5C)
-  if (boxDist > -0.055) {
-    const rimT = 1 - Math.abs(boxDist + 0.025) / 0.03;
-    const blend = Math.max(0, Math.min(1, rimT)) * 0.75;
-    r = r * (1 - blend) + 84 * blend;
-    g = g * (1 - blend) + 92 * blend;
-    b = b * (1 - blend) + 106 * blend;
-  }
-
-  // Inner subtle precision ring (hexagonal outer frame)
-  const hexOuter = sdHexagon(nx, ny, 0.52);
-  const hexRingDist = Math.abs(hexOuter) - 0.042;
-  if (hexRingDist < 0) {
-    // Crisp light steel silver (#E5E7EB)
-    r = 228;
-    g = 232;
-    b = 240;
-  }
-
-  // Inner dark recessed core inside hex
-  if (hexOuter < -0.042) {
-    r = 24;
-    g = 27;
-    b = 33;
-  }
-
-  // Precision steel-blue lightning bolt / speed glyph inside hexagon
-  const inUpperBolt = pointInTriangle(nx, ny, 0.06, -0.34, -0.18, 0.03, 0.03, 0.03);
-  const inLowerBolt = pointInTriangle(nx, ny, -0.06, 0.34, 0.18, -0.03, -0.03, -0.03);
-  const boltCore = sdSegment(nx, ny, -0.08, 0.01, 0.08, -0.01) < 0.035;
-
-  if (inUpperBolt || inLowerBolt || boltCore) {
-    // Vibrant steel blue gradient (#60A5FA -> #3B82F6)
-    const boltT = Math.min(1, Math.max(0, (ny + 0.34) / 0.68));
-    r = 96 - boltT * 37;
-    g = 165 - boltT * 35;
-    b = 250 - boltT * 4;
-  }
-
-  // Anti-aliased outer edge alpha
-  if (boxDist > -0.015) {
-    const edgeAlpha = Math.max(0, Math.min(1, (0.015 - boxDist) / 0.03));
-    a = Math.round(edgeAlpha * 255);
-  }
-
-  return [Math.round(r), Math.round(g), Math.round(b), a];
+function signedDistRoundedBox(px: number, py: number, halfW: number, halfH: number, r: number): number {
+  const qx = Math.abs(px) - halfW + r;
+  const qy = Math.abs(py) - halfH + r;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
 }
 
-function renderIconPng(size: number): Buffer {
+function blendPixel(
+  dst: Uint8Array,
+  idx: number,
+  r: number,
+  g: number,
+  b: number,
+  alpha: number
+): void {
+  const a = Math.max(0, Math.min(1, alpha));
+  if (a <= 0) return;
+  const dstA = dst[idx + 3] / 255;
+  const outA = a + dstA * (1 - a);
+  if (outA <= 0) return;
+  dst[idx] = Math.round((r * a + dst[idx] * dstA * (1 - a)) / outA);
+  dst[idx + 1] = Math.round((g * a + dst[idx + 1] * dstA * (1 - a)) / outA);
+  dst[idx + 2] = Math.round((b * a + dst[idx + 2] * dstA * (1 - a)) / outA);
+  dst[idx + 3] = Math.round(outA * 255);
+}
+
+function renderIconRgba(size: number): Uint8Array {
   const rgba = new Uint8Array(size * size * 4);
-  const ss = size <= 32 ? 6 : 4; // extra supersampling for tiny 16px/24px icons
+  const center = (size - 1) / 2;
+  const halfExtent = size * 0.43;
+  const radius = size * 0.19;
+  const aa = 1.05;
 
+  // Modern minimalist RJSP dark-grey rounded squircle with subtle metallic rim & steel-blue telemetry pulse
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
-      let sr = 0;
-      let sg = 0;
-      let sb = 0;
-      let sa = 0;
+      const idx = (y * size + x) * 4;
+      const nx = x - center;
+      const ny = y - center;
+      const sd = signedDistRoundedBox(nx, ny, halfExtent, halfExtent, radius);
+      if (sd < aa) {
+        const cov = Math.max(0, Math.min(1, (aa - sd) / (aa * 1.4)));
+        const t = (y / size) * 0.8 + (x / size) * 0.2;
+        const baseR = Math.round(38 - t * 10);
+        const baseG = Math.round(41 - t * 10);
+        const baseB = Math.round(49 - t * 11);
+        blendPixel(rgba, idx, baseR, baseG, baseB, cov);
 
-      for (let sy = 0; sy < ss; sy++) {
-        for (let sx = 0; sx < ss; sx++) {
-          const px = ((x + (sx + 0.5) / ss) / size) * 2 - 1;
-          const py = ((y + (sy + 0.5) / ss) / size) * 2 - 1;
-          const [r, g, b, a] = sampleIconPixel(px, py);
-          const alphaNorm = a / 255;
-          sr += r * alphaNorm;
-          sg += g * alphaNorm;
-          sb += b * alphaNorm;
-          sa += alphaNorm;
+        // Crisp 1.5px inner slate bezel border
+        const borderDist = Math.abs(sd + size * 0.025);
+        if (borderDist < size * 0.022) {
+          const bCov = Math.max(0, Math.min(1, 1 - borderDist / (size * 0.022))) * cov * 0.65;
+          blendPixel(rgba, idx, 96, 104, 120, bCov);
         }
       }
 
-      const samples = ss * ss;
-      const avgA = sa / samples;
-      const idx = (y * size + x) * 4;
-      if (avgA > 0.001) {
-        rgba[idx] = Math.min(255, Math.round(sr / sa));
-        rgba[idx + 1] = Math.min(255, Math.round(sg / sa));
-        rgba[idx + 2] = Math.min(255, Math.round(sb / sa));
-        rgba[idx + 3] = Math.min(255, Math.round(avgA * 255));
+      // Stylized subtle hex/shield frame in muted silver
+      const shieldHalfW = size * 0.255;
+      const shieldHalfH = size * 0.255;
+      const innerSd = signedDistRoundedBox(nx, ny, shieldHalfW, shieldHalfH, size * 0.075);
+      const ringDist = Math.abs(innerSd);
+      const ringStroke = Math.max(1.1, size * 0.036);
+      if (ringDist < ringStroke) {
+        const rCov = Math.max(0, Math.min(1, 1 - ringDist / ringStroke)) * 0.88;
+        blendPixel(rgba, idx, 212, 218, 228, rCov);
+      }
+
+      // Signature electric steel-blue telemetry bolt/pulse across center
+      const p1: [number, number] = [size * 0.24, size * 0.54];
+      const p2: [number, number] = [size * 0.39, size * 0.54];
+      const p3: [number, number] = [size * 0.46, size * 0.33];
+      const p4: [number, number] = [size * 0.55, size * 0.67];
+      const p5: [number, number] = [size * 0.62, size * 0.47];
+      const p6: [number, number] = [size * 0.76, size * 0.47];
+
+      const dPulse = Math.min(
+        distanceToSegment(x, y, p1[0], p1[1], p2[0], p2[1]),
+        distanceToSegment(x, y, p2[0], p2[1], p3[0], p3[1]),
+        distanceToSegment(x, y, p3[0], p3[1], p4[0], p4[1]),
+        distanceToSegment(x, y, p4[0], p4[1], p5[0], p5[1]),
+        distanceToSegment(x, y, p5[0], p5[1], p6[0], p6[1])
+      );
+      const pulseStroke = Math.max(1.3, size * 0.044);
+      if (dPulse < pulseStroke) {
+        const pCov = Math.max(0, Math.min(1, 1 - dPulse / pulseStroke));
+        blendPixel(rgba, idx, 59, 130, 246, pCov);
       }
     }
   }
+  return rgba;
+}
 
-  return encodePng(size, size, rgba);
+function encodeRgbaToIcoDib(size: number, rgba: Uint8Array): Buffer {
+  // Windows 32-bpp bottom-up DIB BMP without BITMAPFILEHEADER + 1-bpp AND mask
+  const headerSize = 40;
+  const xorSize = size * size * 4;
+  const andRowBytes = Math.ceil(size / 32) * 4;
+  const andSize = andRowBytes * size;
+  const buf = Buffer.alloc(headerSize + xorSize + andSize);
+
+  buf.writeUInt32LE(headerSize, 0);
+  buf.writeInt32LE(size, 4);
+  buf.writeInt32LE(size * 2, 8); // biHeight = 2 * height (XOR + AND)
+  buf.writeUInt16LE(1, 12); // biPlanes
+  buf.writeUInt16LE(32, 14); // biBitCount
+  buf.writeUInt32LE(0, 16); // BI_RGB
+  buf.writeUInt32LE(xorSize + andSize, 20);
+
+  for (let y = 0; y < size; y++) {
+    const srcRow = size - 1 - y; // bottom-up
+    for (let x = 0; x < size; x++) {
+      const srcIdx = (srcRow * size + x) * 4;
+      const dstIdx = headerSize + (y * size + x) * 4;
+      const r = rgba[srcIdx];
+      const g = rgba[srcIdx + 1];
+      const b = rgba[srcIdx + 2];
+      const a = rgba[srcIdx + 3];
+      buf[dstIdx] = b;
+      buf[dstIdx + 1] = g;
+      buf[dstIdx + 2] = r;
+      buf[dstIdx + 3] = a;
+
+      if (a < 128) {
+        const andByteIdx = headerSize + xorSize + y * andRowBytes + (x >> 3);
+        buf[andByteIdx] |= 0x80 >> (x & 7);
+      }
+    }
+  }
+  return buf;
+}
+
+function buildMultiResIco(
+  frames: Array<{ size: number; rgba: Uint8Array; png: Buffer }>
+): Buffer {
+  const count = frames.length;
+  const header = Buffer.alloc(6);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // type = 1 (.ICO)
+  header.writeUInt16LE(count, 4);
+
+  const dirEntries: Buffer[] = [];
+  const payloads: Buffer[] = [];
+  let offset = 6 + count * 16;
+
+  for (const frame of frames) {
+    const payload = frame.size >= 256 ? frame.png : encodeRgbaToIcoDib(frame.size, frame.rgba);
+    const entry = Buffer.alloc(16);
+    entry[0] = frame.size >= 256 ? 0 : frame.size;
+    entry[1] = frame.size >= 256 ? 0 : frame.size;
+    entry[2] = 0;
+    entry[3] = 0;
+    entry.writeUInt16LE(1, 4);
+    entry.writeUInt16LE(32, 6);
+    entry.writeUInt32LE(payload.length, 8);
+    entry.writeUInt32LE(offset, 12);
+    dirEntries.push(entry);
+    payloads.push(payload);
+    offset += payload.length;
+  }
+
+  return Buffer.concat([header, ...dirEntries, ...payloads]);
 }
 
 function main() {
@@ -259,21 +240,24 @@ function main() {
   fs.mkdirSync(iconsDir, { recursive: true });
   fs.mkdirSync(publicDir, { recursive: true });
 
-  const rendered = SIZES.map((size) => {
-    const png = renderIconPng(size);
+  const frames = SIZES.map((size) => {
+    const rgba = renderIconRgba(size);
+    const png = encodeRgbaToPng(size, size, rgba);
     fs.writeFileSync(path.join(iconsDir, `${size}x${size}.png`), png);
-    return { size, png };
+    return { size, rgba, png };
   });
 
-  const largest = rendered[rendered.length - 1].png;
-  fs.writeFileSync(path.join(buildDir, 'icon.png'), largest);
-  fs.writeFileSync(path.join(publicDir, 'icon.png'), largest);
+  const master256 = frames[frames.length - 1].png;
+  fs.writeFileSync(path.join(buildDir, 'icon.png'), master256);
+  fs.writeFileSync(path.join(publicDir, 'icon.png'), master256);
 
-  const ico = encodeIco(rendered);
-  fs.writeFileSync(path.join(buildDir, 'icon.ico'), ico);
-  fs.writeFileSync(path.join(publicDir, 'favicon.ico'), ico);
+  const icoBuffer = buildMultiResIco(frames);
+  fs.writeFileSync(path.join(buildDir, 'icon.ico'), icoBuffer);
+  fs.writeFileSync(path.join(publicDir, 'favicon.ico'), icoBuffer);
 
-  console.log(`Generated ${SIZES.length} PNG sizes + build/icon.ico (${ico.length} bytes)`);
+  console.log(
+    `Generated ${SIZES.join('/')}px PNGs + Windows .ICO (${icoBuffer.length} bytes) in build/ and public/.`
+  );
 }
 
 main();

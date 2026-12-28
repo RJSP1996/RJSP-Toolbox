@@ -1,5 +1,12 @@
 import React from 'react';
-import { Activity, Gauge, Power, Trash2, PackageX } from 'lucide-react';
+import {
+  Gauge,
+  Activity,
+  Power,
+  Trash2,
+  PackageMinus,
+  Shield,
+} from 'lucide-react';
 import type { TabId } from '../core/types';
 
 interface TabNavigationProps {
@@ -8,13 +15,7 @@ interface TabNavigationProps {
   activeStartupCount: number;
   reclaimableJunkLabel: string;
   installedAppsCount: number;
-}
-
-interface TabDef {
-  id: TabId;
-  label: string;
-  icon: React.ComponentType<{ className?: string }>;
-  meta?: string;
+  appxCount: number;
 }
 
 export const TabNavigation: React.FC<TabNavigationProps> = ({
@@ -23,63 +24,85 @@ export const TabNavigation: React.FC<TabNavigationProps> = ({
   activeStartupCount,
   reclaimableJunkLabel,
   installedAppsCount,
+  appxCount,
 }) => {
-  const tabs: TabDef[] = [
+  const tabs: {
+    id: TabId;
+    label: string;
+    meta?: string;
+    icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
+  }[] = [
     { id: 'optimizer', label: 'System Optimizer', icon: Gauge },
     { id: 'monitor', label: 'Performance Monitor', icon: Activity },
-    { id: 'startup', label: 'Startup Manager', icon: Power, meta: `${activeStartupCount}` },
-    { id: 'junk', label: 'Junk Cleaner', icon: Trash2, meta: reclaimableJunkLabel },
-    { id: 'uninstaller', label: 'Program Uninstaller', icon: PackageX, meta: `${installedAppsCount}` },
+    {
+      id: 'startup',
+      label: 'Startup Manager',
+      meta: String(activeStartupCount),
+      icon: Power,
+    },
+    {
+      id: 'junk',
+      label: 'Junk Cleaner',
+      meta: reclaimableJunkLabel,
+      icon: Trash2,
+    },
+    {
+      id: 'uninstaller',
+      label: 'Uninstaller',
+      meta: String(installedAppsCount),
+      icon: PackageMinus,
+    },
+    {
+      id: 'privacy',
+      label: 'Privacy & Tweaks',
+      meta: appxCount > 0 ? String(appxCount) : undefined,
+      icon: Shield,
+    },
   ];
 
   return (
     <nav
-      aria-label="RJSP Toolbox tools"
-      className="shrink-0 border-b border-[#2A2D34] bg-[#191B1F] px-3 sm:px-5"
+      role="tablist"
+      aria-label="RJSP Toolbox modules"
+      className="no-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[#2C2F36] bg-[#181A1E] px-3 sm:px-5"
     >
-      <div
-        role="tablist"
-        aria-label="Toolbox panels"
-        className="flex flex-wrap items-center gap-1 py-1.5 sm:flex-nowrap sm:overflow-x-auto no-scrollbar"
-      >
-        {tabs.map((tab) => {
-          const Icon = tab.icon;
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              id={`tab-${tab.id}`}
-              aria-selected={isActive}
-              aria-controls={`panel-${tab.id}`}
-              onClick={() => onSelectTab(tab.id)}
-              className={`btn-press relative flex h-9 items-center gap-2 rounded-md px-3 text-[13px] font-medium whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--accent-primary)] ${
-                isActive
-                  ? 'bg-[#262930] text-[#F3F4F6] border border-[#363A43]'
-                  : 'border border-transparent text-[#9BA1AE] hover:bg-[#21242A] hover:text-[#E5E7EB]'
+      {tabs.map((tab) => {
+        const Icon = tab.icon;
+        const active = activeTab === tab.id;
+        return (
+          <button
+            key={tab.id}
+            id={`tab-${tab.id}`}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            aria-controls={`panel-${tab.id}`}
+            onClick={() => onSelectTab(tab.id)}
+            className={`btn-press relative flex h-11 shrink-0 items-center gap-2 border-b-2 px-3 text-xs font-medium whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] ${
+              active
+                ? 'border-[var(--accent-primary)] text-[#F3F4F6]'
+                : 'border-transparent text-[#888E9B] hover:text-[#D1D5DB]'
+            }`}
+          >
+            <Icon
+              className={`h-3.5 w-3.5 shrink-0 ${
+                active ? 'text-[var(--accent-text)]' : 'text-[#7C8290]'
               }`}
-            >
-              <Icon
-                className={`h-4 w-4 shrink-0 ${
-                  isActive ? 'text-[var(--accent-text)]' : 'text-[#7C8290]'
+              aria-hidden={true}
+            />
+            <span>{tab.label}</span>
+            {tab.meta && (
+              <span
+                className={`font-mono text-[11px] tabular-nums ${
+                  active ? 'text-[var(--accent-text)]' : 'text-[#6E7480]'
                 }`}
-                aria-hidden="true"
-              />
-              <span>{tab.label}</span>
-              {tab.meta !== undefined && (
-                <span
-                  className={`font-mono text-[11px] tabular-nums ${
-                    isActive ? 'text-[var(--accent-text)]' : 'text-[#6E7480]'
-                  }`}
-                >
-                  · {tab.meta}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
+              >
+                ({tab.meta})
+              </span>
+            )}
+          </button>
+        );
+      })}
     </nav>
   );
 };

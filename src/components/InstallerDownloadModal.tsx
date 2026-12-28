@@ -1,0 +1,165 @@
+import React, { useState } from 'react';
+import { X, Download, CheckCircle2, PackageCheck, ShieldCheck, Loader2 } from 'lucide-react';
+import {
+  APP_BUILD_DATE,
+  APP_VERSION,
+  BUILD_KIT_FILENAME,
+  INSTALLER_EXE_FILENAME,
+} from '../core/version';
+import { downloadBuildKitArchive } from '../services/downloadBuildKit';
+
+interface InstallerDownloadModalProps {
+  open: boolean;
+  onClose: () => void;
+}
+
+export const InstallerDownloadModal: React.FC<InstallerDownloadModalProps> = ({
+  open,
+  onClose,
+}) => {
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadDone, setDownloadDone] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  const handleDownload = async () => {
+    if (isDownloading) return;
+    setIsDownloading(true);
+    setDownloadError(null);
+
+    const ok = await downloadBuildKitArchive();
+    setIsDownloading(false);
+    if (ok) {
+      setDownloadDone(true);
+    } else {
+      setDownloadError('Could not download the Build Kit archive. Verify the app dev/build server.');
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4"
+      role="presentation"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="installer-modal-title"
+        className="w-full max-w-xl rounded-xl border border-[#32353D] bg-[#202227] shadow-2xl"
+      >
+        <div className="flex items-center justify-between border-b border-[#2C2F37] px-5 py-4">
+          <div>
+            <h2 id="installer-modal-title" className="text-base font-semibold text-[#F3F4F6]">
+              Download RJSP Toolbox Windows Installer Kit
+            </h2>
+            <p className="mt-0.5 text-xs text-[#9BA1AE] tabular-nums">
+              Version v{APP_VERSION} · Build {APP_BUILD_DATE} · Windows 10 / 11 (x64)
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close installer download dialog"
+            className="btn-press flex h-8 w-8 items-center justify-center rounded-md text-[#9BA1AE] hover:bg-[#2C2F37] hover:text-white focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="space-y-4 px-5 py-5 text-xs">
+          <div className="rounded-lg border border-[#2C2F37] bg-[#1A1C20] p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[#F3F4F6]">Hassle-Free Self-Contained Package</span>
+              <span className="font-mono text-[11px] text-[#34D399]">{BUILD_KIT_FILENAME}</span>
+            </div>
+            <p className="leading-relaxed text-[#9BA1AE]">
+              Includes the pre-compiled UI (`dist/`), pre-bundled Electron host (`dist-electron/`),
+              multi-resolution `icon.ico`, NSIS configuration, and automated one-click builder
+              scripts with TLS 1.2 &amp; mirror resilience—zero source dependency conflicts on Windows.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div className="flex items-start gap-2.5 rounded-lg border border-[#2C2F37] bg-[#1A1C20] p-3">
+              <PackageCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-text)]" aria-hidden="true" />
+              <div>
+                <div className="font-medium text-[#E5E7EB]">All Runtimes &amp; DLLs Verified</div>
+                <div className="mt-0.5 text-[11px] text-[#888E9B]">
+                  Packages ffmpeg.dll, libEGL.dll, libGLESv2.dll, d3dcompiler_47.dll, icudtl.dat,
+                  and app.asar.
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-start gap-2.5 rounded-lg border border-[#2C2F37] bg-[#1A1C20] p-3">
+              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+              <div>
+                <div className="font-medium text-[#E5E7EB]">Automated .EXE Builder</div>
+                <div className="mt-0.5 text-[11px] text-[#888E9B]">
+                  Outputs <span className="font-mono text-[#D1D5DB]">{INSTALLER_EXE_FILENAME}</span>{' '}
+                  with Start Menu &amp; Desktop shortcuts.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-[#2C2F37] bg-[#17181C] p-3.5 text-[11px] text-[#9BA1AE] space-y-1">
+            <div className="font-semibold text-[#D1D5DB]">Quick Windows Setup:</div>
+            <div>1. Extract {BUILD_KIT_FILENAME} on Windows 10/11 (x64).</div>
+            <div>
+              2. Double-click <span className="font-mono text-[#E5E7EB]">Build-RJSP-Toolbox-Installer.bat</span>.
+            </div>
+            <div>
+              3. Run <span className="font-mono text-[#34D399]">release\{INSTALLER_EXE_FILENAME}</span> to install natively.
+            </div>
+          </div>
+
+          {downloadDone && (
+            <div
+              className="flex items-center gap-2 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-3.5 py-2.5 text-xs text-[#A7F3D0]"
+              aria-live="polite"
+            >
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+              <span>Download started for {BUILD_KIT_FILENAME}.</span>
+            </div>
+          )}
+
+          {downloadError && (
+            <div className="rounded-lg border border-[#542D30] bg-[#2A191B] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
+              {downloadError}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-end gap-2.5 border-t border-[#2C2F37] px-5 py-3.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="btn-press rounded-md border border-[#343842] bg-[#262930] px-3.5 py-1.5 text-xs font-medium text-[#D1D5DB] hover:bg-[#2E323B]"
+          >
+            Close
+          </button>
+          <button
+            type="button"
+            disabled={isDownloading}
+            onClick={handleDownload}
+            className="btn-press inline-flex items-center gap-2 rounded-md bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+          >
+            {isDownloading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>
+              {isDownloading ? 'Preparing Archive...' : `Download Build Kit (v${APP_VERSION})`}
+            </span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

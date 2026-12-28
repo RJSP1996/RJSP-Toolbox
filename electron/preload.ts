@@ -1,30 +1,44 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { DesktopBridgeApi } from '../src/services/desktopBridge';
 
-const desktopApi = {
+const api: DesktopBridgeApi = {
   isNativeDesktop: true,
   platform: process.platform,
   windowControls: {
-    minimize: (): Promise<void> => ipcRenderer.invoke('rjsp:window-minimize'),
-    toggleMaximize: (): Promise<boolean> => ipcRenderer.invoke('rjsp:window-toggle-maximize'),
-    close: (): Promise<void> => ipcRenderer.invoke('rjsp:window-close'),
-    isMaximized: (): Promise<boolean> => ipcRenderer.invoke('rjsp:window-is-maximized'),
-    onMaximizeChange: (callback: (maximized: boolean) => void): (() => void) => {
-      const listener = (_event: Electron.IpcRendererEvent, value: boolean) => callback(value);
-      ipcRenderer.on('rjsp:window-maximized-changed', listener);
-      return () => {
-        ipcRenderer.removeListener('rjsp:window-maximized-changed', listener);
-      };
+    minimize: () => ipcRenderer.invoke('window:minimize'),
+    toggleMaximize: () => ipcRenderer.invoke('window:toggle-maximize'),
+    close: () => ipcRenderer.invoke('window:close'),
+    isMaximized: () => ipcRenderer.invoke('window:is-maximized'),
+    onMaximizeChange: (cb) => {
+      const listener = (_ev: Electron.IpcRendererEvent, maximized: boolean) => cb(maximized);
+      ipcRenderer.on('window:maximize-changed', listener);
+      return () => ipcRenderer.removeListener('window:maximize-changed', listener);
     },
   },
   system: {
-    getInitialState: () => ipcRenderer.invoke('rjsp:system-get-state'),
-    getLiveTelemetry: () => ipcRenderer.invoke('rjsp:system-live-telemetry'),
-    runFullOptimize: () => ipcRenderer.invoke('rjsp:system-run-optimize'),
-    toggleStartupItem: (item: unknown) => ipcRenderer.invoke('rjsp:system-toggle-startup', item),
-    cleanJunkCategories: (categories: unknown) => ipcRenderer.invoke('rjsp:system-clean-junk', categories),
-    uninstallProgram: (program: unknown, purgeLeftovers: boolean) =>
-      ipcRenderer.invoke('rjsp:system-uninstall-program', { program, purgeLeftovers }),
+    getInitialState: () => ipcRenderer.invoke('sys:initial-state'),
+    getLiveTelemetry: () => ipcRenderer.invoke('sys:live-telemetry'),
+    syncTraySchedule: (opts) => ipcRenderer.invoke('sys:sync-tray-schedule', opts),
+    onScheduledCleanup: (cb) => {
+      const listener = (_ev: Electron.IpcRendererEvent, ts: string) => cb(ts);
+      ipcRenderer.on('sys:scheduled-cleanup-done', listener);
+      return () => ipcRenderer.removeListener('sys:scheduled-cleanup-done', listener);
+    },
+    runFullOptimize: (opts) => ipcRenderer.invoke('sys:run-full-optimize', opts),
+    trimMemory: () => ipcRenderer.invoke('sys:trim-memory'),
+    killProcess: (pid) => ipcRenderer.invoke('sys:kill-process', pid),
+    setProcessPriority: (opts) => ipcRenderer.invoke('sys:set-process-priority', opts),
+    toggleStartupItem: (item) => ipcRenderer.invoke('sys:toggle-startup', item),
+    cleanJunkCategories: (opts) => ipcRenderer.invoke('sys:clean-junk', opts),
+    rescanJunk: () => ipcRenderer.invoke('sys:rescan-junk'),
+    scanLargeAndDuplicates: (folders) => ipcRenderer.invoke('sys:scan-large-duplicates', folders),
+    quarantineFilePaths: (opts) => ipcRenderer.invoke('sys:quarantine-paths', opts),
+    switchPowerPlan: (opts) => ipcRenderer.invoke('sys:switch-power-plan', opts),
+    applyPrivacyTweak: (opts) => ipcRenderer.invoke('sys:apply-privacy-tweak', opts),
+    removeAppxPackage: (packageFullName) => ipcRenderer.invoke('sys:remove-appx', packageFullName),
+    uninstallProgram: (opts) => ipcRenderer.invoke('sys:uninstall-program', opts),
+    showToastNotification: (opts) => ipcRenderer.invoke('sys:toast', opts),
   },
 };
 
-contextBridge.exposeInMainWorld('rjspDesktop', desktopApi);
+contextBridge.exposeInMainWorld('rjspDesktop', api);

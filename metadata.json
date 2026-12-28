@@ -1,6 +1,5 @@
 {
   "name": "RJSP Toolbox",
-  "description": "Fast, automated Windows system optimizer, startup manager, junk cleaner, and deep program uninstaller with a clean dark grey interface.",
-  "requestFramePermissions": [],
-  "majorCapabilities": []
+  "description": "Automated Windows system optimizer, real-time performance monitor, startup manager, junk & duplicate cleaner, privacy & bloatware remover, and deep program uninstaller.",
+  "requestFramePermissions": []
 }
