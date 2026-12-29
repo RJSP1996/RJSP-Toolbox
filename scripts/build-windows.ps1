@@ -174,12 +174,21 @@ try {
     if ($RebuildFromSource -or -not $HasPrecompiled) {
         Write-Host "[2/6] Rebuilding UI & Electron bundles from source..." -ForegroundColor Yellow
         Invoke-Checked "npm install" { npm install --no-audit --no-fund --legacy-peer-deps }
+        $EsbuildBin = Join-Path $RootDir "node_modules\.bin\esbuild.cmd"
+        $EsbuildInstallJs = Join-Path $RootDir "node_modules\esbuild\install.js"
+        if (Test-Path $EsbuildInstallJs) {
+            $global:LASTEXITCODE = 0
+            & $EsbuildBin --version *> $null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "      Restoring esbuild binary (install script was skipped)..." -ForegroundColor Gray
+                Invoke-Checked "esbuild install.js" { & node $EsbuildInstallJs }
+            }
+        }
         $TsxBin = Join-Path $RootDir "node_modules\.bin\tsx.cmd"
         Invoke-Checked "Generate icons" { & $TsxBin scripts/generate-icons.ts }
         Invoke-Checked "Vite frontend build" { npm run build }
         $DistElectronDir = Join-Path $RootDir "dist-electron"
         New-Item -ItemType Directory -Force -Path $DistElectronDir | Out-Null
-        $EsbuildBin = Join-Path $RootDir "node_modules\.bin\esbuild.cmd"
         Invoke-Checked "Bundle Electron main" { & $EsbuildBin electron/main.ts --bundle --platform=node --format=cjs --target=node20 --external:electron --outfile=dist-electron/main.js }
         Invoke-Checked "Bundle Electron preload" { & $EsbuildBin electron/preload.ts --bundle --platform=node --format=cjs --target=node20 --external:electron --outfile=dist-electron/preload.js }
         Set-Content -Path (Join-Path $DistElectronDir "package.json") -Value '{"type":"commonjs"}' -Encoding ASCII
@@ -222,6 +231,68 @@ try {
     }
     $ElectronVersion = (Get-Content -Raw -Path $ElectronPkgPath | ConvertFrom-Json).version
     $ElectronDistDir = Join-Path $PackagerDir "node_modules\electron\dist"
+    $ElectronExePath = Join-Path $ElectronDistDir "electron.exe"
+    $ElectronPathTxt = Join-Path $PackagerDir "node_modules\electron\path.txt"
+
+    # npm v11+/v12+ (Node 24/26) may block electron's postinstall script via allowScripts, leaving dist\ empty.
+    if (-not (Test-Path $ElectronExePath)) {
+        Write-Host "      Electron binary missing (postinstall skipped or incomplete); acquiring Electron v$ElectronVersion..." -ForegroundColor Yellow
+        if (Test-Path $ElectronDistDir) {
+            Remove-Item -Path $ElectronDistDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path $ElectronPathTxt) {
+            Remove-Item -Path $ElectronPathTxt -Force -ErrorAction SilentlyContinue
+        }
+
+        $ElectronInstallScript = Join-Path $PackagerDir "node_modules\electron\install.js"
+        if (Test-Path $ElectronInstallScript) {
+            Push-Location (Join-Path $PackagerDir "node_modules\electron")
+            try {
+                $global:LASTEXITCODE = 0
+                & node install.js
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path $ElectronExePath)) {
+                    Write-Host "      Retrying Electron binary download via npmmirror..." -ForegroundColor DarkYellow
+                    if (Test-Path $ElectronDistDir) {
+                        Remove-Item -Path $ElectronDistDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                    if (Test-Path $ElectronPathTxt) {
+                        Remove-Item -Path $ElectronPathTxt -Force -ErrorAction SilentlyContinue
+                    }
+                    $env:ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/"
+                    $global:LASTEXITCODE = 0
+                    & node install.js
+                }
+            }
+            finally {
+                Pop-Location
+            }
+        }
+
+        if (-not (Test-Path $ElectronExePath)) {
+            Write-Host "      Downloading Electron v$ElectronVersion runtime ZIP via curl/PowerShell fallback..." -ForegroundColor DarkYellow
+            $ElectronZip = Join-Path $ToolsDir "electron-v$ElectronVersion-win32-x64.zip"
+            $ElectronUrls = @(
+                "https://github.com/electron/electron/releases/download/v$ElectronVersion/electron-v$ElectronVersion-win32-x64.zip",
+                "https://npmmirror.com/mirrors/electron/v$ElectronVersion/electron-v$ElectronVersion-win32-x64.zip"
+            )
+            $ZipOk = Download-FileResilient -Urls $ElectronUrls -Destination $ElectronZip
+            if ($ZipOk) {
+                New-Item -ItemType Directory -Force -Path $ElectronDistDir | Out-Null
+                $SevenZa = Join-Path $PackagerDir "node_modules\7zip-bin\win\x64\7za.exe"
+                if (Test-Path $SevenZa) {
+                    Invoke-Checked "Extract Electron runtime archive" { & $SevenZa x -y -bd $ElectronZip "-o$ElectronDistDir" }
+                } else {
+                    Expand-Archive -Path $ElectronZip -DestinationPath $ElectronDistDir -Force
+                }
+                Set-Content -Path $ElectronPathTxt -Value "electron.exe" -Encoding ASCII -NoNewline
+                Remove-Item -Path $ElectronZip -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
+    if (-not (Test-Path $ElectronExePath)) {
+        throw "Electron binary (electron.exe) is missing at $ElectronExePath. Check internet/proxy access to github.com or npmmirror.com."
+    }
     Write-Host "      Resolved Electron v$ElectronVersion" -ForegroundColor Gray
 
     # [4/6] Prepare CommonJS Electron entry & pre-extract winCodeSign without macOS symlinks (no admin/Developer Mode required)
@@ -289,6 +360,10 @@ try {
 
     # [5/6] Package standalone Windows executable and NSIS Installer (.exe)
     Write-Host "[5/6] Packaging standalone Windows executable and NSIS Installer (.exe)..." -ForegroundColor Yellow
+    $UnpackedDir = Join-Path $RootDir "release\win-unpacked"
+    if (Test-Path $UnpackedDir) {
+        Remove-Item -Path $UnpackedDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if (-not $NpmReachable -and -not $env:ELECTRON_BUILDER_BINARIES_MIRROR) {
         $env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
     }
