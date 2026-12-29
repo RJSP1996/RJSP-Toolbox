@@ -1,10 +1,10 @@
 import React, { useRef, useState } from 'react';
-import { X, RotateCcw, Check, Download, Loader2, Upload, FileDown, Plus, Trash2, Shield } from 'lucide-react';
+import { X, RotateCcw, Check, Download, Loader2, Upload, FileDown, Plus, Trash2, Shield, Sun, Moon, Contrast, Zap } from 'lucide-react';
 import { parseSettingsProfile, serializeSettingsProfile } from '../core/engine';
 import { triggerTextFileDownload } from '../core/report';
 import { APP_VERSION } from '../core/version';
 import { downloadBuildKitArchive } from '../services/downloadBuildKit';
-import type { AccentTheme, AppSettings } from '../core/types';
+import type { AccentTheme, AppSettings, ThemeMode } from '../core/types';
 
 interface SettingsModalProps {
   open: boolean;
@@ -145,33 +145,67 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="max-h-[70vh] space-y-5 overflow-y-auto px-5 py-5">
-          <div>
-            <span className="block text-xs font-semibold text-[#D1D5DB]">Accent Color</span>
-            <div className="mt-2.5 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-              {ACCENT_OPTIONS.map((option) => {
-                const selected = settings.accent === option.id;
-                return (
-                  <button
-                    key={option.id}
-                    type="button"
-                    onClick={() => onUpdateSettings({ accent: option.id })}
-                    aria-pressed={selected}
-                    className={`btn-press flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap ${
-                      selected
-                        ? 'border-[var(--accent-primary)] bg-[#282B33] text-white'
-                        : 'border-[#30343D] bg-[#1A1C20] text-[#9BA1AE] hover:border-[#424754] hover:text-[#E5E7EB]'
-                    }`}
-                  >
-                    <span
-                      className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full"
-                      style={{ backgroundColor: option.swatch }}
+          <div className="space-y-3">
+            <div>
+              <span className="block text-xs font-semibold text-[#D1D5DB]">Display Theme Mode</span>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'dark', label: 'Dark Mode', icon: Moon },
+                    { id: 'light', label: 'Light Mode', icon: Sun },
+                    { id: 'high-contrast', label: 'High Contrast', icon: Contrast },
+                  ] as const
+                ).map((mode) => {
+                  const Icon = mode.icon;
+                  const selected = settings.themeMode === mode.id;
+                  return (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ themeMode: mode.id as ThemeMode })}
+                      aria-pressed={selected}
+                      className={`btn-press flex items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap ${
+                        selected
+                          ? 'border-[var(--accent-primary)] bg-[#282B33] text-white'
+                          : 'border-[#30343D] bg-[#1A1C20] text-[#9BA1AE] hover:border-[#424754] hover:text-[#E5E7EB]'
+                      }`}
                     >
-                      {selected && <Check className="h-2.5 w-2.5 text-white" aria-hidden="true" />}
-                    </span>
-                    <span>{option.label}</span>
-                  </button>
-                );
-              })}
+                      <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+                      <span>{mode.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <span className="block text-xs font-semibold text-[#D1D5DB]">Accent Color</span>
+              <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {ACCENT_OPTIONS.map((option) => {
+                  const selected = settings.accent === option.id;
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ accent: option.id })}
+                      aria-pressed={selected}
+                      className={`btn-press flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium whitespace-nowrap ${
+                        selected
+                          ? 'border-[var(--accent-primary)] bg-[#282B33] text-white'
+                          : 'border-[#30343D] bg-[#1A1C20] text-[#9BA1AE] hover:border-[#424754] hover:text-[#E5E7EB]'
+                      }`}
+                    >
+                      <span
+                        className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full"
+                        style={{ backgroundColor: option.swatch }}
+                      >
+                        {selected && <Check className="h-2.5 w-2.5 text-white" aria-hidden="true" />}
+                      </span>
+                      <span>{option.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -338,6 +372,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Real-Time Auto-Remediation Rules */}
+          <div className="space-y-3 rounded-lg border border-[#2C2F37] bg-[#1A1C20] px-4 py-3.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Zap className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+                <div>
+                  <div className="text-xs font-semibold text-[#D1D5DB]">
+                    Real-Time Auto-Remediation Rules
+                  </div>
+                  <div className="text-[11px] text-[#888E9B]">
+                    Automatically mitigate threshold spikes in the background with tray notifications.
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.autoRemediation.enabled}
+                aria-label="Enable automatic threshold remediation"
+                onClick={() =>
+                  onUpdateSettings({
+                    autoRemediation: {
+                      ...settings.autoRemediation,
+                      enabled: !settings.autoRemediation.enabled,
+                    },
+                  })
+                }
+                className={`btn-press relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+                  settings.autoRemediation.enabled
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]'
+                    : 'border-[#3B3F4A] bg-[#262930]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 rounded-full bg-white transition-transform duration-150 ${
+                    settings.autoRemediation.enabled ? 'translate-x-5' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 pt-1">
+              <label className="flex items-center gap-2 rounded border border-[#282B33] bg-[#16171A] px-2.5 py-2 text-xs text-[#D1D5DB]">
+                <input
+                  type="checkbox"
+                  checked={settings.autoRemediation.autoTrimRam}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      autoRemediation: {
+                        ...settings.autoRemediation,
+                        autoTrimRam: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-[var(--accent-primary)]"
+                />
+                <span>Auto-Trim Standby RAM</span>
+              </label>
+
+              <label className="flex items-center gap-2 rounded border border-[#282B33] bg-[#16171A] px-2.5 py-2 text-xs text-[#D1D5DB]">
+                <input
+                  type="checkbox"
+                  checked={settings.autoRemediation.autoCleanJunk}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      autoRemediation: {
+                        ...settings.autoRemediation,
+                        autoCleanJunk: e.target.checked,
+                      },
+                    })
+                  }
+                  className="accent-[var(--accent-primary)]"
+                />
+                <span>Auto-Quarantine Junk</span>
+              </label>
+
+              <label className="flex items-center justify-between gap-2 rounded border border-[#282B33] bg-[#16171A] px-2.5 py-1.5 text-xs text-[#9BA1AE]">
+                <span>Cooldown (min)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={settings.autoRemediation.cooldownMinutes}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      autoRemediation: {
+                        ...settings.autoRemediation,
+                        cooldownMinutes: Math.min(60, Math.max(1, Number(e.target.value) || 10)),
+                      },
+                    })
+                  }
+                  className="h-6 w-14 rounded border border-[#343842] bg-[#121316] px-1.5 text-right font-mono text-xs text-[#F3F4F6]"
+                />
+              </label>
             </div>
           </div>
 

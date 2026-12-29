@@ -2,13 +2,19 @@ export type TabId =
   | 'optimizer'
   | 'monitor'
   | 'startup'
+  | 'services'
+  | 'winget'
   | 'junk'
+  | 'storage'
+  | 'scripts'
   | 'network'
   | 'repair'
   | 'uninstaller'
   | 'privacy';
 
 export type AccentTheme = 'blue' | 'emerald' | 'amber' | 'indigo';
+
+export type ThemeMode = 'dark' | 'light' | 'high-contrast';
 
 export type ScheduledCleanupCadence = 'off' | '6h' | 'daily';
 
@@ -145,7 +151,11 @@ export interface BackupEntry {
     | 'power-plan'
     | 'preset-profile'
     | 'network-dns'
-    | 'system-repair';
+    | 'system-repair'
+    | 'service-backup'
+    | 'winget-action'
+    | 'script-run'
+    | 'auto-remediation';
   title: string;
   detail: string;
   targetIds?: string[];
@@ -171,8 +181,16 @@ export interface UninstallResult {
   registryBackupCreated: boolean;
 }
 
+export interface AutoRemediationSettings {
+  enabled: boolean;
+  autoTrimRam: boolean;
+  autoCleanJunk: boolean;
+  cooldownMinutes: number;
+}
+
 export interface AppSettings {
   accent: AccentTheme;
+  themeMode: ThemeMode;
   createRestorePointOnUninstall: boolean;
   backupRegistryOnChange: boolean;
   quarantineToRecycleBin: boolean;
@@ -185,6 +203,7 @@ export interface AppSettings {
   junkAlertThresholdGb: number;
   tempAlertThresholdC: number;
   scheduledCleanup: ScheduledCleanupCadence;
+  autoRemediation: AutoRemediationSettings;
   duplicateScanFolders: string[];
   ignoredStartupIds: string[];
   ignoredJunkCategoryIds: string[];
@@ -281,6 +300,125 @@ export interface OptimizationPreset {
   badgeText: string;
 }
 
+// --- New Power-User Types ---
+
+export type ServiceStartupType = 'Automatic' | 'Manual' | 'Disabled';
+export type ServiceStatus = 'Running' | 'Stopped';
+export type ServiceCategory = 'Telemetry' | 'Performance' | 'Networking' | 'Update' | 'System';
+
+export interface WindowsServiceItem {
+  id: string;
+  name: string;
+  displayName: string;
+  description: string;
+  category: ServiceCategory;
+  status: ServiceStatus;
+  startupType: ServiceStartupType;
+  recommendedStartupType?: ServiceStartupType;
+  safeToDisable: boolean;
+  ramMb: number;
+}
+
+export type ScheduledTaskState = 'Ready' | 'Running' | 'Disabled';
+
+export interface ScheduledTaskItem {
+  id: string;
+  name: string;
+  taskPath: string;
+  publisher: string;
+  trigger: string;
+  nextRun: string;
+  lastRun: string;
+  state: ScheduledTaskState;
+  impact: StartupImpact;
+  safeToDisable: boolean;
+}
+
+export interface WingetPackageItem {
+  id: string;
+  packageId: string;
+  name: string;
+  publisher: string;
+  installedVersion?: string;
+  availableVersion: string;
+  category: 'Runtimes' | 'Utilities' | 'Browsers' | 'Developer' | 'Media';
+  sizeMb: number;
+  installed: boolean;
+  hasUpdate: boolean;
+  selected: boolean;
+  description: string;
+}
+
+export interface StorageNode {
+  id: string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  fileCount: number;
+  kind: 'drive' | 'folder' | 'file';
+  category: 'system' | 'apps' | 'media' | 'cache' | 'archives';
+  safeToClean: boolean;
+  children?: StorageNode[];
+}
+
+export type ScriptRiskLevel = 'Safe' | 'Moderate' | 'Admin';
+
+export interface PowerShellSnippet {
+  id: string;
+  name: string;
+  category: 'Performance' | 'Network' | 'Privacy' | 'Maintenance' | 'Custom';
+  description: string;
+  risk: ScriptRiskLevel;
+  script: string;
+  dryRunTargets: {
+    kind: 'registry' | 'service' | 'file' | 'command';
+    target: string;
+    before: string;
+    after: string;
+  }[];
+  isCustom?: boolean;
+  lastRunAt?: string;
+}
+
+export interface ScriptExecutionResult {
+  ok: boolean;
+  exitCode: number;
+  output: string;
+  durationMs: number;
+  executedAt: string;
+}
+
+export interface DryRunDiffItem {
+  id: string;
+  kind: 'registry' | 'service' | 'file' | 'startup' | 'command';
+  target: string;
+  action: string;
+  before: string;
+  after: string;
+  impact: string;
+  reversible: boolean;
+}
+
+export interface HealthHistoryPoint {
+  id: string;
+  timestamp: string;
+  label: string;
+  score: number;
+  bootSeconds: number;
+  memoryUsedGb: number;
+  junkGb: number;
+}
+
+export interface AutoRemediationEvent {
+  id: string;
+  timestamp: string;
+  rule: 'ram-trim' | 'junk-clean';
+  title: string;
+  detail: string;
+  metricBefore: string;
+  metricAfter: string;
+}
+
 export interface ToolboxState {
   metrics: SystemMetrics;
   baseline: OptimizationBaseline;
@@ -292,6 +430,13 @@ export interface ToolboxState {
   powerPlans: PowerPlanOption[];
   privacyTweaks: PrivacyTweak[];
   appxPackages: AppxPackageItem[];
+  services: WindowsServiceItem[];
+  scheduledTasks: ScheduledTaskItem[];
+  wingetPackages: WingetPackageItem[];
+  storageRoots: StorageNode[];
+  powerShellSnippets: PowerShellSnippet[];
+  healthHistory: HealthHistoryPoint[];
+  remediationEvents: AutoRemediationEvent[];
   backups: BackupEntry[];
   settings: AppSettings;
   activePresetId?: OptimizationPresetId | null;

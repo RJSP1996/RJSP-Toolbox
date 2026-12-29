@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   CheckSquare,
+  Eye,
   Globe,
   HardDrive,
   MemoryStick,
@@ -23,6 +24,7 @@ interface OptimizePreviewModalProps {
   state: ToolboxState;
   settings: AppSettings;
   onApplySelected: (options: OptimizationChecklistOptions) => void;
+  onPreviewDiff?: (options: OptimizationChecklistOptions) => void;
   onClose: () => void;
 }
 
@@ -31,6 +33,7 @@ export const OptimizePreviewModal: React.FC<OptimizePreviewModalProps> = ({
   state,
   settings,
   onApplySelected,
+  onPreviewDiff,
   onClose,
 }) => {
   const [options, setOptions] = useState<OptimizationChecklistOptions>({
@@ -231,7 +234,7 @@ export const OptimizePreviewModal: React.FC<OptimizePreviewModalProps> = ({
             {selectedCount === steps.length ? 'Clear All' : 'Select All'}
           </button>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={onClose}
@@ -239,6 +242,20 @@ export const OptimizePreviewModal: React.FC<OptimizePreviewModalProps> = ({
             >
               Cancel
             </button>
+            {onPreviewDiff && (
+              <button
+                type="button"
+                disabled={selectedCount === 0}
+                onClick={() => {
+                  onClose();
+                  onPreviewDiff(options);
+                }}
+                className="btn-press inline-flex items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-3.5 py-2 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Eye className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+                <span>Dry-Run Diff</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={selectedCount === 0}

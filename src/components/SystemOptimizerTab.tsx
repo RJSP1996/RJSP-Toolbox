@@ -6,6 +6,7 @@ import {
   Cpu,
   HardDrive,
   Clock,
+  Eye,
   MemoryStick,
   ArrowRight,
   ShieldCheck,
@@ -20,9 +21,12 @@ import {
   Shield,
 } from 'lucide-react';
 import { formatBytes, OPTIMIZATION_PRESETS } from '../core/engine';
+import { HealthTrendsCard } from './HealthTrendsCard';
 import type {
   AppSettings,
+  AutoRemediationEvent,
   BackupEntry,
+  HealthHistoryPoint,
   OptimizationBaseline,
   OptimizationModule,
   OptimizationPresetId,
@@ -37,6 +41,8 @@ interface SystemOptimizerTabProps {
   currentPingMs: number;
   modules: OptimizationModule[];
   backups: BackupEntry[];
+  healthHistory: HealthHistoryPoint[];
+  remediationEvents: AutoRemediationEvent[];
   settings: AppSettings;
   reclaimableJunkBytes: number;
   highImpactStartupCount: number;
@@ -46,8 +52,10 @@ interface SystemOptimizerTabProps {
   lastSummary: OptimizationSummary | null;
   activePresetId?: OptimizationPresetId | null;
   onRunFullOptimize: () => void;
+  onPreviewFullOptimizeDiff: () => void;
   onOpenPreviewChecklist: () => void;
   onApplyPreset: (presetId: OptimizationPresetId) => void;
+  onPreviewPresetDiff: (presetId: OptimizationPresetId) => void;
   onOpenRollbackHistory: () => void;
   onRestoreBackup: (backupId: string) => void;
   onExportAuditReport: (format: 'json' | 'txt') => void;
@@ -60,6 +68,8 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
   currentPingMs,
   modules,
   backups,
+  healthHistory,
+  remediationEvents,
   settings,
   reclaimableJunkBytes,
   highImpactStartupCount,
@@ -69,8 +79,10 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
   lastSummary,
   activePresetId,
   onRunFullOptimize,
+  onPreviewFullOptimizeDiff,
   onOpenPreviewChecklist,
   onApplyPreset,
+  onPreviewPresetDiff,
   onOpenRollbackHistory,
   onRestoreBackup,
   onExportAuditReport,
@@ -142,6 +154,16 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={onPreviewFullOptimizeDiff}
+              disabled={isOptimizing}
+              className="btn-press flex h-11 items-center gap-2 rounded-lg border border-[#343842] bg-[#262930] px-3.5 text-xs font-semibold text-[#E5E7EB] hover:bg-[#2E323B] disabled:cursor-not-allowed disabled:opacity-60 whitespace-nowrap"
+            >
+              <Eye className="h-4 w-4 text-[var(--accent-text)]" aria-hidden="true" />
+              <span>Dry-Run Diff</span>
+            </button>
+
             <button
               type="button"
               onClick={onOpenPreviewChecklist}
@@ -346,28 +368,42 @@ export const SystemOptimizerTab: React.FC<SystemOptimizerTabProps> = ({
                   </p>
                 </div>
 
-                <div className="mt-4 flex items-center justify-between border-t border-[#2A2D34] pt-3">
+                <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#2A2D34] pt-3">
                   <span className="font-mono text-[10px] uppercase tracking-wide text-[#7C8290]">
                     {preset.badgeText}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => onApplyPreset(preset.id)}
-                    className={`btn-press inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap ${
-                      isActive
-                        ? 'border border-[#2F3B36] bg-[#1C2622] text-[#34D399]'
-                        : 'border border-[#343842] bg-[#262930] text-[#E5E7EB] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white'
-                    }`}
-                  >
-                    {isActive && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
-                    <span>{isActive ? 'Active' : 'Apply Preset'}</span>
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onPreviewPresetDiff(preset.id)}
+                      title={`Preview dry-run diff for ${preset.name}`}
+                      aria-label={`Dry-run diff for ${preset.name}`}
+                      className="btn-press inline-flex h-7 w-7 items-center justify-center rounded-md border border-[#343842] bg-[#202227] text-[#9BA1AE] hover:bg-[#2E323B] hover:text-white"
+                    >
+                      <Eye className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onApplyPreset(preset.id)}
+                      className={`btn-press inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11px] font-semibold whitespace-nowrap ${
+                        isActive
+                          ? 'border border-[#2F3B36] bg-[#1C2622] text-[#34D399]'
+                          : 'border border-[#343842] bg-[#262930] text-[#E5E7EB] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white'
+                      }`}
+                    >
+                      {isActive && <CheckCircle2 className="h-3 w-3" aria-hidden="true" />}
+                      <span>{isActive ? 'Active' : 'Apply Preset'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             );
           })}
         </div>
       </section>
+
+      {/* Historical Health Score & Benchmark Trends */}
+      <HealthTrendsCard history={healthHistory} remediationEvents={remediationEvents} />
 
       {/* Before vs After Optimization Benchmark Comparison */}
       <section

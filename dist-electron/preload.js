@@ -45,7 +45,16 @@ var api = {
     runPingSweep: (activeDnsHost) => import_electron.ipcRenderer.invoke("sys:ping-sweep", activeDnsHost),
     runRepairTask: (taskId) => import_electron.ipcRenderer.invoke("sys:run-repair-task", taskId),
     getHardwareSpecs: () => import_electron.ipcRenderer.invoke("sys:hardware-specs"),
-    showToastNotification: (opts) => import_electron.ipcRenderer.invoke("sys:toast", opts)
+    showToastNotification: (opts) => import_electron.ipcRenderer.invoke("sys:toast", opts),
+    getServicesAndTasks: () => import_electron.ipcRenderer.invoke("sys:services-tasks"),
+    setServiceState: (opts) => import_electron.ipcRenderer.invoke("sys:set-service-state", opts),
+    setScheduledTaskState: (opts) => import_electron.ipcRenderer.invoke("sys:set-scheduled-task", opts),
+    listWingetUpdates: () => import_electron.ipcRenderer.invoke("sys:winget-list"),
+    upgradeWingetPackage: (packageId) => import_electron.ipcRenderer.invoke("sys:winget-upgrade", packageId),
+    installWingetPackage: (packageId) => import_electron.ipcRenderer.invoke("sys:winget-install", packageId),
+    scanStorageTreemap: (rootPath) => import_electron.ipcRenderer.invoke("sys:scan-storage-treemap", rootPath),
+    runCustomPowerShell: (script) => import_electron.ipcRenderer.invoke("sys:run-powershell", script),
+    updateTrayStatus: (opts) => import_electron.ipcRenderer.invoke("sys:update-tray-status", opts)
   }
 };
 import_electron.contextBridge.exposeInMainWorld("rjspDesktop", api);

@@ -10,7 +10,13 @@ import {
 } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { PowerPlanId, RepairTaskId, StartupItem } from '../src/core/types';
+import type {
+  PowerPlanId,
+  RepairTaskId,
+  ServiceStartupType,
+  ServiceStatus,
+  StartupItem,
+} from '../src/core/types';
 import type { ProcessPriorityClass } from '../src/core/telemetry';
 import {
   applyPrivacyTweakWindows,
@@ -18,22 +24,30 @@ import {
   flushDnsCacheWindows,
   getHardwareSpecsWindows,
   getInitialNativeSnapshot,
+  getServicesAndTasksWindows,
+  installWingetPackageWindows,
   killProcessWindows,
+  listWingetUpdatesWindows,
   quarantinePathsWindows,
   removeAppxPackageWindows,
   resetNetworkStackWindows,
   restoreBackupWindows,
+  runCustomPowerShellWindows,
   runPingSweepWindows,
   runRepairTaskWindows,
   scanLargeAndDuplicateFilesNative,
   scanLiveJunkCategories,
+  scanStorageTreemapWindows,
   setProcessPriorityWindows,
+  setScheduledTaskStateWindows,
+  setServiceStateWindows,
   switchDnsProviderWindows,
   switchPowerPlanWindows,
   syncWindowsLoginStartup,
   toggleStartupRegistryWindows,
   trimStandbyMemoryWindows,
   uninstallProgramWindows,
+  upgradeWingetPackageWindows,
 } from './windowsBackend';
 
 interface WindowBounds {
@@ -108,17 +122,32 @@ function loadSafeWindowBounds(): WindowBounds {
   }
 }
 
-function saveWindowBounds(win: BrowserWindow): void {
-  try {
-    const maximized = win.isMaximized();
-    const bounds = maximized ? win.getNormalBounds() : win.getBounds();
-    fs.writeFileSync(
-      getBoundsFile(),
-      JSON.stringify({ ...bounds, maximized }, null, 2),
-      'utf-8'
-    );
-  } catch {
-    // Ignore persistence errors
+let boundsSaveTimer: NodeJS.Timeout | null = null;
+
+function saveWindowBounds(win: BrowserWindow, immediate = false): void {
+  const flush = () => {
+    try {
+      if (win.isDestroyed()) return;
+      const maximized = win.isMaximized();
+      const bounds = maximized ? win.getNormalBounds() : win.getBounds();
+      fs.writeFileSync(
+        getBoundsFile(),
+        JSON.stringify({ ...bounds, maximized }, null, 2),
+        'utf-8'
+      );
+    } catch {
+      // Ignore persistence errors
+    }
+  };
+
+  if (boundsSaveTimer) {
+    clearTimeout(boundsSaveTimer);
+    boundsSaveTimer = null;
+  }
+  if (immediate) {
+    flush();
+  } else {
+    boundsSaveTimer = setTimeout(flush, 250);
   }
 }
 
@@ -203,13 +232,13 @@ function createWindow(): void {
     mainWindow?.webContents.send('window:maximize-changed', false);
   });
   mainWindow.on('resize', () => {
-    if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow);
+    if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow, false);
   });
   mainWindow.on('move', () => {
-    if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow);
+    if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow, false);
   });
   mainWindow.on('close', (e) => {
-    if (mainWindow) saveWindowBounds(mainWindow);
+    if (mainWindow) saveWindowBounds(mainWindow, true);
     if (!isQuitting && minimizeToTrayEnabled) {
       e.preventDefault();
       mainWindow?.hide();
@@ -346,6 +375,38 @@ if (!gotSingleLock) {
       runRepairTaskWindows(taskId)
     );
     ipcMain.handle('sys:hardware-specs', async () => getHardwareSpecsWindows());
+    ipcMain.handle('sys:services-tasks', async () => getServicesAndTasksWindows());
+    ipcMain.handle(
+      'sys:set-service-state',
+      async (_ev, opts: { name: string; status?: ServiceStatus; startupType?: ServiceStartupType }) =>
+        setServiceStateWindows(opts)
+    );
+    ipcMain.handle(
+      'sys:set-scheduled-task',
+      async (_ev, opts: { taskPath: string; enabled: boolean }) =>
+        setScheduledTaskStateWindows(opts)
+    );
+    ipcMain.handle('sys:winget-list', async () => listWingetUpdatesWindows());
+    ipcMain.handle('sys:winget-upgrade', async (_ev, packageId: string) =>
+      upgradeWingetPackageWindows(packageId)
+    );
+    ipcMain.handle('sys:winget-install', async (_ev, packageId: string) =>
+      installWingetPackageWindows(packageId)
+    );
+    ipcMain.handle('sys:scan-storage-treemap', async (_ev, rootPath: string) =>
+      scanStorageTreemapWindows(rootPath)
+    );
+    ipcMain.handle('sys:run-powershell', async (_ev, script: string) =>
+      runCustomPowerShellWindows(script)
+    );
+    ipcMain.handle(
+      'sys:update-tray-status',
+      async (_ev, opts: { tooltip: string; healthScore: number }) => {
+        if (tray && opts?.tooltip) {
+          tray.setToolTip(opts.tooltip);
+        }
+      }
+    );
     ipcMain.handle('sys:toast', async (_ev, opts: { title: string; body: string }) => {
       if (Notification.isSupported()) {
         new Notification({

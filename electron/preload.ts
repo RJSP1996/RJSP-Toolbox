@@ -45,6 +45,15 @@ const api: DesktopBridgeApi = {
     runRepairTask: (taskId) => ipcRenderer.invoke('sys:run-repair-task', taskId),
     getHardwareSpecs: () => ipcRenderer.invoke('sys:hardware-specs'),
     showToastNotification: (opts) => ipcRenderer.invoke('sys:toast', opts),
+    getServicesAndTasks: () => ipcRenderer.invoke('sys:services-tasks'),
+    setServiceState: (opts) => ipcRenderer.invoke('sys:set-service-state', opts),
+    setScheduledTaskState: (opts) => ipcRenderer.invoke('sys:set-scheduled-task', opts),
+    listWingetUpdates: () => ipcRenderer.invoke('sys:winget-list'),
+    upgradeWingetPackage: (packageId) => ipcRenderer.invoke('sys:winget-upgrade', packageId),
+    installWingetPackage: (packageId) => ipcRenderer.invoke('sys:winget-install', packageId),
+    scanStorageTreemap: (rootPath) => ipcRenderer.invoke('sys:scan-storage-treemap', rootPath),
+    runCustomPowerShell: (script) => ipcRenderer.invoke('sys:run-powershell', script),
+    updateTrayStatus: (opts) => ipcRenderer.invoke('sys:update-tray-status', opts),
   },
 };
 

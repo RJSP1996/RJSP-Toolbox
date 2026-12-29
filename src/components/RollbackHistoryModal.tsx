@@ -22,7 +22,11 @@ type HistoryFilter =
   | 'restorable'
   | 'preset-profile'
   | 'startup-backup'
+  | 'service-backup'
   | 'privacy-tweak-backup'
+  | 'winget-action'
+  | 'script-run'
+  | 'auto-remediation'
   | 'recycle-quarantine'
   | 'network-dns'
   | 'system-repair'
@@ -34,7 +38,11 @@ const FILTER_OPTIONS: { id: HistoryFilter; label: string }[] = [
   { id: 'restorable', label: 'Restorable' },
   { id: 'preset-profile', label: 'Presets' },
   { id: 'startup-backup', label: 'Startup' },
+  { id: 'service-backup', label: 'Services' },
   { id: 'privacy-tweak-backup', label: 'Privacy' },
+  { id: 'winget-action', label: 'Winget' },
+  { id: 'script-run', label: 'Scripts' },
+  { id: 'auto-remediation', label: 'Auto-Rules' },
   { id: 'recycle-quarantine', label: 'Quarantine' },
   { id: 'network-dns', label: 'Network' },
   { id: 'system-repair', label: 'Repair' },
@@ -53,6 +61,10 @@ const KIND_LABELS: Record<BackupEntry['kind'], string> = {
   'preset-profile': 'Preset Profile',
   'network-dns': 'Network & DNS',
   'system-repair': 'System Repair',
+  'service-backup': 'Service Policy',
+  'winget-action': 'Winget Package',
+  'script-run': 'PowerShell Script',
+  'auto-remediation': 'Auto-Remediation',
 };
 
 export const RollbackHistoryModal: React.FC<RollbackHistoryModalProps> = ({

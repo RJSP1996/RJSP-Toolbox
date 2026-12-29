@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   AppxPackageItem,
+  HealthHistoryPoint,
   InstalledProgram,
   JunkCategory,
   OptimizationChecklistOptions,
@@ -333,11 +334,22 @@ export function restoreSafetyBackup(state: ToolboxState, backupId: string): Tool
     );
   }
 
+  let nextServices = state.services;
+  if (target.kind === 'service-backup' && target.targetIds?.length) {
+    const idSet = new Set(target.targetIds);
+    nextServices = state.services.map((svc) =>
+      idSet.has(svc.id)
+        ? { ...svc, startupType: 'Automatic', status: 'Running' }
+        : svc
+    );
+  }
+
   return {
     ...state,
     activePresetId: target.kind === 'preset-profile' ? null : state.activePresetId,
     startupItems: nextStartup,
     privacyTweaks: nextTweaks,
+    services: nextServices,
     backups: state.backups.map((b) => (b.id === backupId ? { ...b, restored: true } : b)),
     metrics: {
       ...state.metrics,
@@ -367,12 +379,18 @@ export function parseSettingsProfile(raw: string, fallback: AppSettings): AppSet
   }
 
   const validAccents = new Set(['blue', 'emerald', 'amber', 'indigo']);
+  const validThemes = new Set(['dark', 'light', 'high-contrast']);
   const validCadences = new Set(['off', '6h', 'daily']);
+
+  const candAuto = (candidate.autoRemediation ?? {}) as Partial<AppSettings['autoRemediation']>;
 
   return {
     accent: validAccents.has(String(candidate.accent))
       ? (candidate.accent as AppSettings['accent'])
       : fallback.accent,
+    themeMode: validThemes.has(String(candidate.themeMode))
+      ? (candidate.themeMode as AppSettings['themeMode'])
+      : fallback.themeMode,
     createRestorePointOnUninstall:
       typeof candidate.createRestorePointOnUninstall === 'boolean'
         ? candidate.createRestorePointOnUninstall
@@ -420,6 +438,24 @@ export function parseSettingsProfile(raw: string, fallback: AppSettings): AppSet
     scheduledCleanup: validCadences.has(String(candidate.scheduledCleanup))
       ? (candidate.scheduledCleanup as AppSettings['scheduledCleanup'])
       : fallback.scheduledCleanup,
+    autoRemediation: {
+      enabled:
+        typeof candAuto.enabled === 'boolean'
+          ? candAuto.enabled
+          : fallback.autoRemediation.enabled,
+      autoTrimRam:
+        typeof candAuto.autoTrimRam === 'boolean'
+          ? candAuto.autoTrimRam
+          : fallback.autoRemediation.autoTrimRam,
+      autoCleanJunk:
+        typeof candAuto.autoCleanJunk === 'boolean'
+          ? candAuto.autoCleanJunk
+          : fallback.autoRemediation.autoCleanJunk,
+      cooldownMinutes:
+        typeof candAuto.cooldownMinutes === 'number'
+          ? Math.min(60, Math.max(1, candAuto.cooldownMinutes))
+          : fallback.autoRemediation.cooldownMinutes,
+    },
     duplicateScanFolders:
       Array.isArray(candidate.duplicateScanFolders) && candidate.duplicateScanFolders.length > 0
         ? candidate.duplicateScanFolders.map(String)
@@ -649,29 +685,55 @@ export function applyOptimizationPreset(
     ...state.backups,
   ].slice(0, 100);
 
+  const nextBaseState: ToolboxState = {
+    ...state,
+    activePresetId: presetId,
+    powerPlans: nextPlans,
+    privacyTweaks: nextTweaks,
+    startupItems: nextStartup,
+    backups: newBackups,
+    metrics: {
+      ...state.metrics,
+      memoryUsedGb: nextMemoryUsedGb,
+      memoryFreedMbSession: state.metrics.memoryFreedMbSession + memoryFreedMb,
+      estimatedBootSeconds: nextBootSeconds,
+      cpuUsagePercent:
+        presetId === 'gaming-boost'
+          ? Math.max(8, state.metrics.cpuUsagePercent - 4)
+          : presetId === 'max-battery'
+            ? Math.max(6, state.metrics.cpuUsagePercent - 6)
+            : state.metrics.cpuUsagePercent,
+    },
+  };
+
   return {
     preset,
     changedSummary,
-    nextState: {
-      ...state,
-      activePresetId: presetId,
-      powerPlans: nextPlans,
-      privacyTweaks: nextTweaks,
-      startupItems: nextStartup,
-      backups: newBackups,
-      metrics: {
-        ...state.metrics,
-        memoryUsedGb: nextMemoryUsedGb,
-        memoryFreedMbSession: state.metrics.memoryFreedMbSession + memoryFreedMb,
-        estimatedBootSeconds: nextBootSeconds,
-        cpuUsagePercent:
-          presetId === 'gaming-boost'
-            ? Math.max(8, state.metrics.cpuUsagePercent - 4)
-            : presetId === 'max-battery'
-              ? Math.max(6, state.metrics.cpuUsagePercent - 6)
-              : state.metrics.cpuUsagePercent,
-      },
-    },
+    nextState: appendHealthSnapshot(nextBaseState, nowIso, preset.name),
+  };
+}
+
+export function appendHealthSnapshot(
+  state: ToolboxState,
+  nowIso: string,
+  label: string
+): ToolboxState {
+  const health = calculateSystemHealthScore(state);
+  const junkGb = Number(
+    (state.junkCategories.reduce((sum, c) => sum + c.sizeBytes, 0) / 1024 ** 3).toFixed(2)
+  );
+  const point: HealthHistoryPoint = {
+    id: `hh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: nowIso,
+    label,
+    score: health.score,
+    bootSeconds: state.metrics.estimatedBootSeconds,
+    memoryUsedGb: state.metrics.memoryUsedGb,
+    junkGb,
+  };
+  return {
+    ...state,
+    healthHistory: [...(state.healthHistory ?? []), point].slice(-24),
   };
 }
 
@@ -820,23 +882,27 @@ export function runSelectedOptimizationSteps(
     return mod;
   });
 
-  const nextState: ToolboxState = {
-    ...state,
-    startupItems: nextStartup,
-    junkCategories: nextJunk,
-    privacyTweaks: nextTweaks,
-    modules: nextModules,
-    backups: newBackups.slice(0, 100),
-    metrics: {
-      ...state.metrics,
-      cpuUsagePercent: nextCpu,
-      memoryUsedGb: nextMemoryUsedGb,
-      estimatedBootSeconds: nextBootSeconds,
-      totalSpaceFreedBytes: state.metrics.totalSpaceFreedBytes + junkCleanedBytes,
-      memoryFreedMbSession: state.metrics.memoryFreedMbSession + memoryFreedMb,
-      lastFullOptimizeAt: nowIso,
+  const nextState: ToolboxState = appendHealthSnapshot(
+    {
+      ...state,
+      startupItems: nextStartup,
+      junkCategories: nextJunk,
+      privacyTweaks: nextTweaks,
+      modules: nextModules,
+      backups: newBackups.slice(0, 100),
+      metrics: {
+        ...state.metrics,
+        cpuUsagePercent: nextCpu,
+        memoryUsedGb: nextMemoryUsedGb,
+        estimatedBootSeconds: nextBootSeconds,
+        totalSpaceFreedBytes: state.metrics.totalSpaceFreedBytes + junkCleanedBytes,
+        memoryFreedMbSession: state.metrics.memoryFreedMbSession + memoryFreedMb,
+        lastFullOptimizeAt: nowIso,
+      },
     },
-  };
+    nowIso,
+    'Auto-Optimize'
+  );
 
   return {
     nextState,

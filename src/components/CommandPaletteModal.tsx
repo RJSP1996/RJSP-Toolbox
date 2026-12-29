@@ -2,16 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   CornerDownLeft,
+  Cpu,
   Download,
+  FolderTree,
   Gamepad2,
   Gauge,
   History,
   ListChecks,
+  PackageCheck,
   PackageMinus,
   Power,
   Search,
   Settings,
   Shield,
+  Terminal,
   Trash2,
   Wifi,
   Wrench,
@@ -29,7 +33,11 @@ export interface CommandPaletteAction {
     | 'optimizer'
     | 'monitor'
     | 'startup'
+    | 'services'
+    | 'winget'
     | 'junk'
+    | 'storage'
+    | 'scripts'
     | 'network'
     | 'repair'
     | 'uninstaller'
@@ -58,8 +66,16 @@ function renderActionIcon(icon: CommandPaletteAction['icon']) {
       return <Activity className={cls} aria-hidden="true" />;
     case 'startup':
       return <Power className={cls} aria-hidden="true" />;
+    case 'services':
+      return <Cpu className={cls} aria-hidden="true" />;
+    case 'winget':
+      return <PackageCheck className={cls} aria-hidden="true" />;
     case 'junk':
       return <Trash2 className={cls} aria-hidden="true" />;
+    case 'storage':
+      return <FolderTree className={cls} aria-hidden="true" />;
+    case 'scripts':
+      return <Terminal className={cls} aria-hidden="true" />;
     case 'network':
       return <Wifi className={cls} aria-hidden="true" />;
     case 'repair':

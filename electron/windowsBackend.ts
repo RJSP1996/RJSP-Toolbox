@@ -15,7 +15,14 @@ import type {
   RepairRunResult,
   RepairTaskId,
   ScannedFileItem,
+  ScheduledTaskItem,
+  ScriptExecutionResult,
+  ServiceStartupType,
+  ServiceStatus,
   StartupItem,
+  StorageNode,
+  WindowsServiceItem,
+  WingetPackageItem,
 } from '../src/core/types';
 import { computePingSummary, type PingResult } from '../src/core/network';
 import type {
@@ -631,6 +638,10 @@ export async function uninstallProgramWindows(opts: {
 
 let cachedLiveSnapshot: LiveSystemTelemetrySnapshot | null = null;
 let lastDeepPollAt = 0;
+let lastPingPollAt = 0;
+let cachedPingGw = 1.4;
+let cachedPingDns = 15.8;
+let inFlightTelemetry: Promise<LiveSystemTelemetrySnapshot> | null = null;
 
 export async function collectLiveTelemetry(): Promise<LiveSystemTelemetrySnapshot> {
   const memTotalGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
@@ -647,12 +658,26 @@ export async function collectLiveTelemetry(): Promise<LiveSystemTelemetrySnapsho
   }
 
   const now = Date.now();
-  if (cachedLiveSnapshot && now - lastDeepPollAt < 900) {
-    return cachedLiveSnapshot;
+  if (cachedLiveSnapshot && now - lastDeepPollAt < 2200) {
+    return {
+      ...cachedLiveSnapshot,
+      ramUsedGb: memUsedGb,
+      ramTotalGb: memTotalGb,
+    };
+  }
+
+  if (inFlightTelemetry) {
+    return inFlightTelemetry;
+  }
+
+  const shouldProbePing = now - lastPingPollAt > 15_000;
+  if (shouldProbePing) {
+    lastPingPollAt = now;
   }
   lastDeepPollAt = now;
 
-  const ps = `
+  inFlightTelemetry = (async (): Promise<LiveSystemTelemetrySnapshot> => {
+    const ps = `
 $cpu = [math]::Round((Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average, 1)
 $tempRaw = (Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue | Select-Object -First 1).CurrentTemperature
 $cpuTemp = if ($tempRaw) { [math]::Round(($tempRaw / 10) - 273.15, 1) } else { [math]::Round(44 + $cpu * 0.35, 1) }
@@ -685,9 +710,14 @@ $procs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -Fir
     protectedProcess = $prot
   }
 }
-$pingDns = try { [math]::Round((Test-Connection -ComputerName 1.1.1.1 -Count 1 -ErrorAction Stop).ResponseTime, 1) } catch { 16.2 }
+${
+  shouldProbePing
+    ? `$pingDns = try { [math]::Round((Test-Connection -ComputerName 1.1.1.1 -Count 1 -ErrorAction Stop).ResponseTime, 1) } catch { ${cachedPingDns} }
 $gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
-$pingGw = if ($gw) { try { [math]::Round((Test-Connection -ComputerName $gw -Count 1 -ErrorAction Stop).ResponseTime, 1) } catch { 1.4 } } else { 1.2 }
+$pingGw = if ($gw) { try { [math]::Round((Test-Connection -ComputerName $gw -Count 1 -ErrorAction Stop).ResponseTime, 1) } catch { ${cachedPingGw} } } else { ${cachedPingGw} }`
+    : `$pingDns = ${cachedPingDns}
+$pingGw = ${cachedPingGw}`
+}
 [PSCustomObject]@{
   cpuPercent = $cpu
   cpuTempCelsius = $cpuTemp
@@ -700,63 +730,71 @@ $pingGw = if ($gw) { try { [math]::Round((Test-Connection -ComputerName $gw -Cou
 } | ConvertTo-Json -Depth 4 -Compress
 `;
 
-  try {
-    const out = await runPowerShell(ps, 6000);
-    const data = JSON.parse(out) as {
-      cpuPercent?: number;
-      cpuTempCelsius?: number;
-      gpuName?: string;
-      gpuVramTotalGb?: number;
-      pingGatewayMs?: number;
-      pingDnsMs?: number;
-      volumes?: DiskVolumeInfo[];
-      processes?: Array<{
-        pid: number;
-        name: string;
-        category: ProcessEntry['category'];
-        cpuPercent: number;
-        memoryMb: number;
-        priorityRaw?: string;
-        protectedProcess: boolean;
-      }>;
-    };
+    try {
+      const out = await runPowerShell(ps, 6000);
+      const data = JSON.parse(out) as {
+        cpuPercent?: number;
+        cpuTempCelsius?: number;
+        gpuName?: string;
+        gpuVramTotalGb?: number;
+        pingGatewayMs?: number;
+        pingDnsMs?: number;
+        volumes?: DiskVolumeInfo[];
+        processes?: Array<{
+          pid: number;
+          name: string;
+          category: ProcessEntry['category'];
+          cpuPercent: number;
+          memoryMb: number;
+          priorityRaw?: string;
+          protectedProcess: boolean;
+        }>;
+      };
 
-    const primaryVol = data.volumes?.[0];
-    const mappedProcs: ProcessEntry[] = (data.processes ?? []).map((p) => ({
-      pid: p.pid,
-      name: p.name,
-      category: p.category,
-      cpuPercent: p.cpuPercent,
-      memoryMb: p.memoryMb,
-      priority: PS_PRIORITY_BACK_MAP[p.priorityRaw ?? 'Normal'] ?? 'Normal',
-      protectedProcess: p.protectedProcess,
-    }));
+      if (typeof data.pingGatewayMs === 'number') cachedPingGw = data.pingGatewayMs;
+      if (typeof data.pingDnsMs === 'number') cachedPingDns = data.pingDnsMs;
 
-    cachedLiveSnapshot = {
-      cpuPercent: data.cpuPercent ?? 20,
-      cpuTempCelsius: data.cpuTempCelsius,
-      ramUsedGb: memUsedGb,
-      ramTotalGb: memTotalGb,
-      diskUsedGb: primaryVol?.usedGb ?? 248.4,
-      diskTotalGb: primaryVol?.totalGb ?? 512,
-      gpuName: data.gpuName,
-      gpuVramTotalGb: data.gpuVramTotalGb,
-      pingGatewayMs: data.pingGatewayMs,
-      pingDnsMs: data.pingDnsMs,
-      packetLossPercent: 0,
-      volumes: data.volumes,
-      processes: mappedProcs,
-    };
-    return cachedLiveSnapshot;
-  } catch {
-    return {
-      cpuPercent: 20,
-      ramUsedGb: memUsedGb,
-      ramTotalGb: memTotalGb,
-      diskUsedGb: 248.4,
-      diskTotalGb: 512,
-    };
-  }
+      const primaryVol = data.volumes?.[0];
+      const mappedProcs: ProcessEntry[] = (data.processes ?? []).map((p) => ({
+        pid: p.pid,
+        name: p.name,
+        category: p.category,
+        cpuPercent: p.cpuPercent,
+        memoryMb: p.memoryMb,
+        priority: PS_PRIORITY_BACK_MAP[p.priorityRaw ?? 'Normal'] ?? 'Normal',
+        protectedProcess: p.protectedProcess,
+      }));
+
+      cachedLiveSnapshot = {
+        cpuPercent: data.cpuPercent ?? 20,
+        cpuTempCelsius: data.cpuTempCelsius,
+        ramUsedGb: memUsedGb,
+        ramTotalGb: memTotalGb,
+        diskUsedGb: primaryVol?.usedGb ?? 248.4,
+        diskTotalGb: primaryVol?.totalGb ?? 512,
+        gpuName: data.gpuName,
+        gpuVramTotalGb: data.gpuVramTotalGb,
+        pingGatewayMs: cachedPingGw,
+        pingDnsMs: cachedPingDns,
+        packetLossPercent: 0,
+        volumes: data.volumes,
+        processes: mappedProcs,
+      };
+      return cachedLiveSnapshot;
+    } catch {
+      return {
+        cpuPercent: 20,
+        ramUsedGb: memUsedGb,
+        ramTotalGb: memTotalGb,
+        diskUsedGb: 248.4,
+        diskTotalGb: 512,
+      };
+    } finally {
+      inFlightTelemetry = null;
+    }
+  })();
+
+  return inFlightTelemetry;
 }
 
 export async function syncWindowsLoginStartup(launchAtStartupMinimized: boolean): Promise<void> {
@@ -1035,3 +1073,421 @@ $disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
     return null;
   }
 }
+
+const SAFE_SERVICE_NAME_REGEX = /^[a-zA-Z0-9_.-]{1,128}$/;
+const SAFE_WINGET_ID_REGEX = /^[a-zA-Z0-9.+_-]{2,140}$/;
+
+export async function getServicesAndTasksWindows(): Promise<{
+  services: WindowsServiceItem[];
+  tasks: ScheduledTaskItem[];
+} | null> {
+  if (process.platform !== 'win32') return null;
+
+  const ps = `
+$services = @(
+  Get-CimInstance Win32_Service -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match 'DiagTrack|SysMain|WerSvc|MapsBroker|XboxGipSvc|Spooler|WSearch|wuauserv|Dnscache|WinDefend|BITS|DPS|WpnService|OneSyncSvc|RemoteRegistry|Fax' -or $_.StartMode -eq 'Auto' } |
+    Select-Object -First 32 |
+    ForEach-Object {
+      $cat = if ($_.Name -match 'DiagTrack|WerSvc|DPS') { 'Telemetry' }
+        elseif ($_.Name -match 'Dns|Net|Lanman|Dhcp') { 'Networking' }
+        elseif ($_.Name -match 'wuauserv|BITS|UsoSvc') { 'Update' }
+        elseif ($_.Name -match 'SysMain|WSearch|MapsBroker|Xbox') { 'Performance' }
+        else { 'System' }
+      $safe = $_.Name -notmatch '^(WinDefend|Dnscache|wuauserv|RpcSs|DcomLaunch|PlugPlay|EventLog)$'
+      $startMode = if ($_.StartMode -eq 'Auto') { 'Automatic' } elseif ($_.StartMode -eq 'Disabled') { 'Disabled' } else { 'Manual' }
+      [PSCustomObject]@{
+        id = "win-svc-$($_.Name -replace '[^a-zA-Z0-9]', '_')"
+        name = [string]$_.Name
+        displayName = [string]$_.DisplayName
+        description = if ($_.Description) { ([string]$_.Description).Substring(0, [Math]::Min(140, ([string]$_.Description).Length)) } else { 'Windows background system service.' }
+        category = $cat
+        status = if ($_.State -eq 'Running') { 'Running' } else { 'Stopped' }
+        startupType = $startMode
+        recommendedStartupType = if ($_.Name -match 'DiagTrack|WerSvc|Fax|RemoteRegistry') { 'Disabled' } elseif ($_.Name -match 'SysMain|MapsBroker|WSearch') { 'Manual' } else { $startMode }
+        safeToDisable = $safe
+        ramMb = if ($_.ProcessId -gt 0) {
+          $proc = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
+          if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 0) } else { 12 }
+        } else { 0 }
+      }
+    }
+)
+$tasks = @(
+  Get-ScheduledTask -ErrorAction SilentlyContinue |
+    Where-Object { $_.TaskPath -notmatch '^\\\\Microsoft\\\\Windows\\\\(TaskScheduler|Registry|Time Synchronization)' } |
+    Select-Object -First 24 |
+    ForEach-Object {
+      $info = $_ | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+      $fullPath = "$($_.TaskPath)$($_.TaskName)"
+      $safe = $fullPath -notmatch 'Defender|ScheduledDefrag|WindowsUpdate'
+      [PSCustomObject]@{
+        id = "win-tsk-$($_.TaskName -replace '[^a-zA-Z0-9]', '_')"
+        name = [string]$_.TaskName
+        taskPath = $fullPath
+        publisher = if ($_.Author) { [string]$_.Author } else { 'Microsoft Windows' }
+        trigger = if ($_.Triggers.Count -gt 0) { [string]$_.Triggers[0].CimClass.CimClassName -replace 'MSFT_Task', '' } else { 'System Event' }
+        nextRun = if ($info -and $info.NextRunTime) { $info.NextRunTime.ToString('yyyy-MM-dd HH:mm') } else { 'On Trigger' }
+        lastRun = if ($info -and $info.LastRunTime) { $info.LastRunTime.ToString('yyyy-MM-dd HH:mm') } else { 'Never' }
+        state = if ($_.State -eq 'Disabled') { 'Disabled' } elseif ($_.State -eq 'Running') { 'Running' } else { 'Ready' }
+        impact = if ($fullPath -match 'Telemetry|Appraiser|Consolidator|Update') { 'medium' } else { 'low' }
+        safeToDisable = $safe
+      }
+    }
+)
+[PSCustomObject]@{ services = $services; tasks = $tasks } | ConvertTo-Json -Depth 4 -Compress
+`;
+
+  try {
+    const out = await runPowerShell(ps, 12000);
+    if (!out) return null;
+    const parsed = JSON.parse(out) as {
+      services?: WindowsServiceItem[];
+      tasks?: ScheduledTaskItem[];
+    };
+    return {
+      services: Array.isArray(parsed.services) ? parsed.services : [],
+      tasks: Array.isArray(parsed.tasks) ? parsed.tasks : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function setServiceStateWindows(opts: {
+  name: string;
+  status?: ServiceStatus;
+  startupType?: ServiceStartupType;
+}): Promise<boolean> {
+  if (process.platform !== 'win32') return true;
+  if (!SAFE_SERVICE_NAME_REGEX.test(opts.name)) return false;
+
+  const commands: string[] = [];
+  if (opts.startupType && ['Automatic', 'Manual', 'Disabled'].includes(opts.startupType)) {
+    commands.push(`Set-Service -Name '${opts.name}' -StartupType ${opts.startupType} -ErrorAction Stop`);
+  }
+  if (opts.status === 'Running') {
+    commands.push(`Start-Service -Name '${opts.name}' -ErrorAction Stop`);
+  } else if (opts.status === 'Stopped') {
+    commands.push(`Stop-Service -Name '${opts.name}' -Force -ErrorAction Stop`);
+  }
+  if (commands.length === 0) return true;
+
+  try {
+    await runPowerShell(commands.join('; '), 10000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function setScheduledTaskStateWindows(opts: {
+  taskPath: string;
+  enabled: boolean;
+}): Promise<boolean> {
+  if (process.platform !== 'win32') return true;
+  if (!opts.taskPath || opts.taskPath.length > 260) return false;
+
+  const escaped = opts.taskPath.replace(/'/g, "''");
+  const action = opts.enabled ? 'Enable-ScheduledTask' : 'Disable-ScheduledTask';
+  const ps = `
+$target = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { "$($_.TaskPath)$($_.TaskName)" -eq '${escaped}' } | Select-Object -First 1
+if (-not $target) { exit 1 }
+${action} -InputObject $target -ErrorAction Stop | Out-Null
+`;
+  try {
+    await runPowerShell(ps, 10000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function listWingetUpdatesWindows(): Promise<WingetPackageItem[] | null> {
+  if (process.platform !== 'win32') return null;
+  try {
+    const { stdout } = await execFileAsync(
+      'winget.exe',
+      ['upgrade', '--accept-source-agreements', '--disable-interactivity'],
+      { timeout: 20000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+    );
+    const lines = stdout
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0);
+    const dividerIndex = lines.findIndex((l) => /^-{5,}/.test(l.trim()));
+    if (dividerIndex < 0) return null;
+
+    const items: WingetPackageItem[] = [];
+    for (const row of lines.slice(dividerIndex + 1)) {
+      if (/upgrades available/i.test(row)) break;
+      const cols = row.trim().split(/\s{2,}/);
+      if (cols.length < 4) continue;
+      const [name, packageId, installedVersion, availableVersion] = cols;
+      if (!SAFE_WINGET_ID_REGEX.test(packageId)) continue;
+      items.push({
+        id: `wg-${packageId.replace(/[^a-zA-Z0-9]/g, '_')}`,
+        packageId,
+        name: name.trim(),
+        publisher: packageId.split('.')[0] || 'Winget',
+        installedVersion: installedVersion.trim(),
+        availableVersion: availableVersion.trim(),
+        category: 'Utilities',
+        sizeMb: 45,
+        installed: true,
+        hasUpdate: true,
+        selected: true,
+        description: `Available Winget upgrade (${installedVersion.trim()} -> ${availableVersion.trim()}).`,
+      });
+    }
+    return items.length > 0 ? items : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function upgradeWingetPackageWindows(
+  packageId: string
+): Promise<{ ok: boolean; output: string }> {
+  if (!SAFE_WINGET_ID_REGEX.test(packageId)) {
+    return { ok: false, output: `Invalid Winget package identifier: ${packageId}` };
+  }
+  if (process.platform !== 'win32') {
+    return { ok: true, output: `Simulated Winget upgrade for ${packageId}.` };
+  }
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'winget.exe',
+      [
+        'upgrade',
+        '--id',
+        packageId,
+        '--exact',
+        '--silent',
+        '--accept-package-agreements',
+        '--accept-source-agreements',
+        '--disable-interactivity',
+      ],
+      { timeout: 120000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+    );
+    return {
+      ok: true,
+      output: (stdout || stderr || `Successfully upgraded ${packageId}.`).trim(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      output: err instanceof Error ? err.message : `Failed to upgrade ${packageId}.`,
+    };
+  }
+}
+
+export async function installWingetPackageWindows(
+  packageId: string
+): Promise<{ ok: boolean; output: string }> {
+  if (!SAFE_WINGET_ID_REGEX.test(packageId)) {
+    return { ok: false, output: `Invalid Winget package identifier: ${packageId}` };
+  }
+  if (process.platform !== 'win32') {
+    return { ok: true, output: `Simulated Winget install for ${packageId}.` };
+  }
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      'winget.exe',
+      [
+        'install',
+        '--id',
+        packageId,
+        '--exact',
+        '--silent',
+        '--accept-package-agreements',
+        '--accept-source-agreements',
+        '--disable-interactivity',
+      ],
+      { timeout: 120000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }
+    );
+    return {
+      ok: true,
+      output: (stdout || stderr || `Successfully installed ${packageId}.`).trim(),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      output: err instanceof Error ? err.message : `Failed to install ${packageId}.`,
+    };
+  }
+}
+
+function classifyStorageCategory(
+  nameLower: string
+): StorageNode['category'] {
+  if (/temp|cache|crashdump|softwaredistribution|d3dscache/.test(nameLower)) return 'cache';
+  if (/download|backup|iso|archive|zip|package/.test(nameLower)) return 'archives';
+  if (/program files|steam|adobe|apps/.test(nameLower)) return 'apps';
+  if (/windows|system32|winsxs/.test(nameLower)) return 'system';
+  return 'media';
+}
+
+async function measureDirShallowStatsAsync(
+  dirPath: string
+): Promise<{ sizeBytes: number; fileCount: number }> {
+  let sizeBytes = 0;
+  let fileCount = 0;
+  try {
+    const stack = [{ dir: dirPath, depth: 0 }];
+    while (stack.length > 0 && fileCount < 3500) {
+      const current = stack.pop()!;
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (fileCount >= 3500) break;
+        const full = path.join(current.dir, entry.name);
+        if (entry.isDirectory()) {
+          if (current.depth < 2) stack.push({ dir: full, depth: current.depth + 1 });
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.promises.stat(full);
+            sizeBytes += st.size;
+            fileCount += 1;
+          } catch {
+            // Skip locked files
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore permission errors
+  }
+  return { sizeBytes, fileCount };
+}
+
+export async function scanStorageTreemapWindows(rootPath: string): Promise<StorageNode | null> {
+  if (process.platform !== 'win32') return null;
+  const normalized = path.resolve(rootPath);
+  if (!fs.existsSync(normalized)) return null;
+
+  let totalEntriesVisited = 0;
+  const MAX_ENTRIES = 6500;
+
+  const walkNode = async (targetPath: string, depth: number): Promise<StorageNode> => {
+    const name = path.basename(targetPath) || targetPath;
+    const lower = targetPath.toLowerCase();
+    const category = classifyStorageCategory(lower);
+    const safeToClean =
+      category === 'cache' || /downloads|backups|temp/i.test(lower);
+
+    let sizeBytes = 0;
+    let fileCount = 0;
+    const childNodes: StorageNode[] = [];
+
+    if (depth >= 2 || totalEntriesVisited >= MAX_ENTRIES) {
+      const stats = await measureDirShallowStatsAsync(targetPath);
+      return {
+        id: `tree-${Buffer.from(targetPath).toString('hex').slice(0, 12)}`,
+        name,
+        path: targetPath,
+        sizeBytes: stats.sizeBytes,
+        fileCount: stats.fileCount,
+        kind: depth === 0 ? 'drive' : 'folder',
+        category,
+        safeToClean,
+      };
+    }
+
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = await fs.promises.readdir(targetPath, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+
+    for (const entry of entries) {
+      if (totalEntriesVisited >= MAX_ENTRIES) break;
+      totalEntriesVisited += 1;
+      const full = path.join(targetPath, entry.name);
+      if (entry.isDirectory()) {
+        const sub = await walkNode(full, depth + 1);
+        sizeBytes += sub.sizeBytes;
+        fileCount += sub.fileCount;
+        if (sub.sizeBytes > 0) childNodes.push(sub);
+      } else if (entry.isFile()) {
+        try {
+          const st = await fs.promises.stat(full);
+          sizeBytes += st.size;
+          fileCount += 1;
+          if (st.size >= 256 * 1024 * 1024) {
+            childNodes.push({
+              id: `tree-${Buffer.from(full).toString('hex').slice(0, 12)}`,
+              name: entry.name,
+              path: full,
+              sizeBytes: st.size,
+              fileCount: 1,
+              kind: 'file',
+              category: classifyStorageCategory(entry.name.toLowerCase()),
+              safeToClean: true,
+            });
+          }
+        } catch {
+          // Ignore unreadable files
+        }
+      }
+    }
+
+    childNodes.sort((a, b) => b.sizeBytes - a.sizeBytes);
+
+    return {
+      id: `tree-${Buffer.from(targetPath).toString('hex').slice(0, 12)}`,
+      name: depth === 0 ? `Local Disk (${normalized})` : name,
+      path: targetPath,
+      sizeBytes,
+      fileCount,
+      kind: depth === 0 ? 'drive' : 'folder',
+      category,
+      safeToClean,
+      children: childNodes.slice(0, 10),
+    };
+  };
+
+  try {
+    return await walkNode(normalized, 0);
+  } catch {
+    return null;
+  }
+}
+
+export async function runCustomPowerShellWindows(script: string): Promise<ScriptExecutionResult> {
+  const start = Date.now();
+  const executedAt = new Date().toISOString();
+  if (process.platform !== 'win32') {
+    return {
+      ok: false,
+      exitCode: 1,
+      output: 'Native PowerShell script execution is only available on Windows desktop builds.',
+      durationMs: Date.now() - start,
+      executedAt,
+    };
+  }
+  try {
+    const out = await runPowerShell(script, 30000);
+    return {
+      ok: true,
+      exitCode: 0,
+      output: out || 'PowerShell script completed with no console output.',
+      durationMs: Date.now() - start,
+      executedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      exitCode: 1,
+      output: err instanceof Error ? err.message : 'PowerShell execution failed.',
+      durationMs: Date.now() - start,
+      executedAt,
+    };
+  }
+}
+

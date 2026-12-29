@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createInitialToolboxState } from './data';
 import {
+  appendHealthSnapshot,
   applyOptimizationPreset,
   autoOptimizeStartupItems,
   calculateSystemHealthScore,
   cleanSelectedJunk,
   formatBytes,
+  OPTIMIZATION_PRESETS,
   optimizeRecommendedPrivacyTweaks,
   parseSettingsProfile,
   quarantineDuplicateScannedFiles,
@@ -22,6 +24,21 @@ import {
   switchPowerPlan,
   togglePrivacyTweak,
 } from './engine';
+import {
+  applyWingetUpgrades,
+  buildChecklistDryRunDiffs,
+  buildPresetDryRunDiffs,
+  buildServicesDryRunDiffs,
+  extractDryRunTargetsFromScript,
+  findStorageNodeByPath,
+  installWingetCatalogPackage,
+  optimizeRecommendedServices,
+  removeStorageNodeByPath,
+  setWindowsServiceStartupType,
+  simulatePowerShellExecution,
+  toggleScheduledTaskState,
+  toggleWindowsServiceStatus,
+} from './powerTools';
 import { buildWindowsDnsScript, computePingSummary, DNS_PROVIDERS } from './network';
 import { buildAuditReportData, formatAuditReportText } from './report';
 import { createInitialHardwareSpecs, formatUptime, REPAIR_TASKS } from './systemInfo';
@@ -327,3 +344,125 @@ test('systemInfo provides offline repair tasks, hardware specs snapshot, and upt
   assert.equal(formatUptime(5.5), '5h 30m');
   assert.equal(formatUptime(26.25), '1d 2h 15m');
 });
+
+test('Windows Services & Scheduled Tasks optimize safely and support status/startup rollback', () => {
+  const initial = createInitialToolboxState();
+  const toggled = toggleWindowsServiceStatus(initial.services, 'svc-diagtrack');
+  assert.equal(toggled.find((s) => s.id === 'svc-diagtrack')?.status, 'Stopped');
+
+  const disabledSvc = setWindowsServiceStartupType(toggled, 'svc-diagtrack', 'Disabled');
+  assert.equal(disabledSvc.find((s) => s.id === 'svc-diagtrack')?.startupType, 'Disabled');
+
+  const tuned = optimizeRecommendedServices(initial.services);
+  assert.ok(tuned.changedIds.length >= 3);
+  assert.ok(tuned.ramSavedMb > 0);
+  // Essential services like WinDefend remain untouched
+  assert.equal(tuned.services.find((s) => s.id === 'svc-windefend')?.status, 'Running');
+
+  const stateWithSvcBackup = {
+    ...initial,
+    services: tuned.services,
+    backups: [
+      {
+        id: 'bk-svc-test',
+        timestamp: '2026-12-28T09:00:00.000Z',
+        kind: 'service-backup' as const,
+        title: 'Tuned services',
+        detail: 'Applied recommended startup policies',
+        targetIds: tuned.changedIds,
+        restorable: true,
+        restored: false,
+      },
+    ],
+  };
+  const rolledBack = restoreSafetyBackup(stateWithSvcBackup, 'bk-svc-test');
+  assert.equal(rolledBack.backups[0].restored, true);
+  assert.equal(rolledBack.services.find((s) => s.id === 'svc-diagtrack')?.startupType, 'Automatic');
+
+  const toggledTasks = toggleScheduledTaskState(initial.scheduledTasks, 'tsk-compat');
+  assert.equal(toggledTasks.find((t) => t.id === 'tsk-compat')?.state, 'Disabled');
+});
+
+test('Winget bulk upgrade & package installation update catalog state cleanly', () => {
+  const initial = createInitialToolboxState();
+  const upgradableCount = initial.wingetPackages.filter((p) => p.installed && p.hasUpdate && p.selected).length;
+  const upgraded = applyWingetUpgrades(initial.wingetPackages);
+  assert.equal(upgraded.upgradedCount, upgradableCount);
+  assert.ok(upgraded.upgradedNames.length > 0);
+
+  const installed = installWingetCatalogPackage(upgraded.packages, 'voidtools.Everything');
+  assert.equal(installed.installedPkg?.installed, true);
+
+  const customInstalled = installWingetCatalogPackage(installed.packages, 'Microsoft.VisualStudioCode');
+  assert.equal(customInstalled.installedPkg?.packageId, 'Microsoft.VisualStudioCode');
+  assert.equal(customInstalled.packages.length, installed.packages.length + 1);
+});
+
+test('Storage treemap lookup & folder quarantine update parent folder sizes accurately', () => {
+  const initial = createInitialToolboxState();
+  const cRoot = initial.storageRoots.find((r) => r.path === 'C:\\')!;
+  const targetPath = 'C:\\Users\\Admin\\Downloads\\Installers';
+  const targetNode = findStorageNodeByPath(initial.storageRoots, targetPath);
+  assert.ok(targetNode && targetNode.sizeBytes > 0);
+
+  const { roots, removedNode } = removeStorageNodeByPath(initial.storageRoots, targetPath);
+  assert.equal(removedNode?.path, targetPath);
+  assert.equal(findStorageNodeByPath(roots, targetPath), null);
+  const updatedC = roots.find((r) => r.path === 'C:\\')!;
+  assert.equal(updatedC.sizeBytes, cRoot.sizeBytes - removedNode!.sizeBytes);
+});
+
+test('PowerShell dry-run extraction, simulator execution, and dry-run diffs produce accurate previews', () => {
+  const targets = extractDryRunTargetsFromScript(
+    `Set-ItemProperty -Path 'HKCU:\\Software\\Test' -Name 'Demo' -Value 1\nStop-Service DiagTrack`
+  );
+  assert.equal(targets[0].kind, 'registry');
+  assert.equal(targets[1].kind, 'service');
+
+  const initial = createInitialToolboxState();
+  const sim = simulatePowerShellExecution(initial.powerShellSnippets[0]);
+  assert.equal(sim.ok, true);
+  assert.equal(sim.exitCode, 0);
+
+  const checklistDiffs = buildChecklistDryRunDiffs(initial, {
+    cleanJunk: true,
+    optimizeStartup: true,
+    trimMemory: true,
+    hardenPrivacy: true,
+    flushDns: true,
+  });
+  assert.ok(checklistDiffs.some((d) => d.kind === 'file'));
+  assert.ok(checklistDiffs.some((d) => d.kind === 'startup'));
+
+  const presetDiffs = buildPresetDryRunDiffs(initial, OPTIMIZATION_PRESETS[1]);
+  assert.ok(presetDiffs.length >= 3);
+
+  const svcDiffs = buildServicesDryRunDiffs(initial.services);
+  assert.ok(svcDiffs.length >= 3);
+});
+
+test('Theme mode, autoRemediation settings, and historical health snapshots persist properly', () => {
+  const initial = createInitialToolboxState();
+  const customSettings = {
+    ...initial.settings,
+    themeMode: 'high-contrast' as const,
+    autoRemediation: {
+      enabled: true,
+      autoTrimRam: true,
+      autoCleanJunk: true,
+      cooldownMinutes: 15,
+    },
+  };
+  const json = serializeSettingsProfile(customSettings, APP_VERSION);
+  const parsed = parseSettingsProfile(json, initial.settings);
+  assert.equal(parsed.themeMode, 'high-contrast');
+  assert.equal(parsed.autoRemediation.enabled, true);
+  assert.equal(parsed.autoRemediation.autoCleanJunk, true);
+  assert.equal(parsed.autoRemediation.cooldownMinutes, 15);
+
+  const beforeLen = initial.healthHistory.length;
+  const snapped = appendHealthSnapshot(initial, '2026-12-28T10:00:00.000Z', 'Manual Check');
+  assert.equal(snapped.healthHistory.length, beforeLen + 1);
+  assert.equal(snapped.healthHistory[snapped.healthHistory.length - 1].label, 'Manual Check');
+});
+

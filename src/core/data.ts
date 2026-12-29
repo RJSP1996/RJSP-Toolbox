@@ -1,8 +1,17 @@
 import type { AppSettings, ToolboxState } from './types';
 import { createInitialTelemetryVolumes } from './telemetry';
+import {
+  createInitialHealthHistory,
+  createInitialPowerShellSnippets,
+  createInitialScheduledTasks,
+  createInitialStorageRoots,
+  createInitialWindowsServices,
+  createInitialWingetPackages,
+} from './powerTools';
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   accent: 'blue',
+  themeMode: 'dark',
   createRestorePointOnUninstall: true,
   backupRegistryOnChange: true,
   quarantineToRecycleBin: true,
@@ -15,6 +24,12 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   junkAlertThresholdGb: 2.0,
   tempAlertThresholdC: 82,
   scheduledCleanup: 'daily',
+  autoRemediation: {
+    enabled: false,
+    autoTrimRam: true,
+    autoCleanJunk: false,
+    cooldownMinutes: 10,
+  },
   duplicateScanFolders: ['%USERPROFILE%\\Downloads', '%USERPROFILE%\\Desktop'],
   ignoredStartupIds: [],
   ignoredJunkCategoryIds: [],
@@ -518,6 +533,13 @@ export function createInitialToolboxState(): ToolboxState {
     powerPlans,
     privacyTweaks,
     appxPackages,
+    services: createInitialWindowsServices(),
+    scheduledTasks: createInitialScheduledTasks(),
+    wingetPackages: createInitialWingetPackages(),
+    storageRoots: createInitialStorageRoots(),
+    powerShellSnippets: createInitialPowerShellSnippets(),
+    healthHistory: createInitialHealthHistory(),
+    remediationEvents: [],
     backups: [],
     settings: { ...DEFAULT_APP_SETTINGS },
     activePresetId: null,

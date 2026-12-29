@@ -9,8 +9,15 @@ import type {
   RepairRunResult,
   RepairTaskId,
   ScannedFileItem,
+  ScheduledTaskItem,
+  ScriptExecutionResult,
+  ServiceStartupType,
+  ServiceStatus,
   StartupItem,
+  StorageNode,
   ToolboxState,
+  WindowsServiceItem,
+  WingetPackageItem,
 } from '../core/types';
 import type { PingResult } from '../core/network';
 import type {
@@ -112,6 +119,22 @@ export interface DesktopBridgeApi {
     runRepairTask?: (taskId: RepairTaskId) => Promise<RepairRunResult>;
     getHardwareSpecs?: () => Promise<HardwareSpecsSnapshot | null>;
     showToastNotification?: (opts: { title: string; body: string }) => Promise<void>;
+    getServicesAndTasks?: () => Promise<{
+      services: WindowsServiceItem[];
+      tasks: ScheduledTaskItem[];
+    } | null>;
+    setServiceState?: (opts: {
+      name: string;
+      status?: ServiceStatus;
+      startupType?: ServiceStartupType;
+    }) => Promise<boolean>;
+    setScheduledTaskState?: (opts: { taskPath: string; enabled: boolean }) => Promise<boolean>;
+    listWingetUpdates?: () => Promise<WingetPackageItem[] | null>;
+    upgradeWingetPackage?: (packageId: string) => Promise<{ ok: boolean; output: string }>;
+    installWingetPackage?: (packageId: string) => Promise<{ ok: boolean; output: string }>;
+    scanStorageTreemap?: (rootPath: string) => Promise<StorageNode | null>;
+    runCustomPowerShell?: (script: string) => Promise<ScriptExecutionResult>;
+    updateTrayStatus?: (opts: { tooltip: string; healthScore: number }) => Promise<void>;
   };
 }
 
@@ -141,7 +164,14 @@ export function loadPersistedState(): ToolboxState {
       ...parsed,
       metrics: { ...initial.metrics, ...(parsed.metrics ?? {}) },
       baseline: { ...initial.baseline, ...(parsed.baseline ?? {}) },
-      settings: { ...DEFAULT_APP_SETTINGS, ...(parsed.settings ?? {}) },
+      settings: {
+        ...DEFAULT_APP_SETTINGS,
+        ...(parsed.settings ?? {}),
+        autoRemediation: {
+          ...DEFAULT_APP_SETTINGS.autoRemediation,
+          ...(parsed.settings?.autoRemediation ?? {}),
+        },
+      },
       modules: Array.isArray(parsed.modules) && parsed.modules.length > 0 ? parsed.modules : initial.modules,
       startupItems:
         Array.isArray(parsed.startupItems) && parsed.startupItems.length > 0
@@ -165,6 +195,32 @@ export function loadPersistedState(): ToolboxState {
           : initial.privacyTweaks,
       appxPackages:
         Array.isArray(parsed.appxPackages) ? parsed.appxPackages : initial.appxPackages,
+      services:
+        Array.isArray(parsed.services) && parsed.services.length > 0
+          ? parsed.services
+          : initial.services,
+      scheduledTasks:
+        Array.isArray(parsed.scheduledTasks) && parsed.scheduledTasks.length > 0
+          ? parsed.scheduledTasks
+          : initial.scheduledTasks,
+      wingetPackages:
+        Array.isArray(parsed.wingetPackages) && parsed.wingetPackages.length > 0
+          ? parsed.wingetPackages
+          : initial.wingetPackages,
+      storageRoots:
+        Array.isArray(parsed.storageRoots) && parsed.storageRoots.length > 0
+          ? parsed.storageRoots
+          : initial.storageRoots,
+      powerShellSnippets:
+        Array.isArray(parsed.powerShellSnippets) && parsed.powerShellSnippets.length > 0
+          ? parsed.powerShellSnippets
+          : initial.powerShellSnippets,
+      healthHistory:
+        Array.isArray(parsed.healthHistory) && parsed.healthHistory.length > 0
+          ? parsed.healthHistory
+          : initial.healthHistory,
+      remediationEvents:
+        Array.isArray(parsed.remediationEvents) ? parsed.remediationEvents : initial.remediationEvents,
       backups: Array.isArray(parsed.backups) ? parsed.backups : initial.backups,
       activePresetId: parsed.activePresetId ?? initial.activePresetId,
       activeDnsProviderId:
