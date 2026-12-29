@@ -289,6 +289,9 @@ try {
 
     # [5/6] Package standalone Windows executable and NSIS Installer (.exe)
     Write-Host "[5/6] Packaging standalone Windows executable and NSIS Installer (.exe)..." -ForegroundColor Yellow
+    if (-not $NpmReachable -and -not $env:ELECTRON_BUILDER_BINARIES_MIRROR) {
+        $env:ELECTRON_BUILDER_BINARIES_MIRROR = "https://npmmirror.com/mirrors/electron-builder-binaries/"
+    }
     $global:LASTEXITCODE = 0
     & $BuilderBin --win nsis --x64 --config electron-builder.yml --config.electronVersion $ElectronVersion --config.electronDist $ElectronDistDir
     if ($LASTEXITCODE -ne 0) {

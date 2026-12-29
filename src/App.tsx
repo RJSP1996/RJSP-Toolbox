@@ -25,7 +25,8 @@ import {
   togglePrivacyTweak,
   toggleStartupItem,
 } from './core/engine';
-import type { DnsProvider } from './core/network';
+import type { DnsProvider, PingResult } from './core/network';
+import { createInitialHardwareSpecs, REPAIR_TASKS } from './core/systemInfo';
 import {
   computeNextTelemetrySample,
   createInitialProcesses,
@@ -48,10 +49,13 @@ import type {
   AppSettings,
   AppxPackageItem,
   BackupEntry,
+  HardwareSpecsSnapshot,
   OptimizationChecklistOptions,
   OptimizationPresetId,
   OptimizationSummary,
   PowerPlanId,
+  RepairRunResult,
+  RepairTaskId,
   ScannedFileItem,
   TabId,
   ToolboxState,
@@ -73,12 +77,17 @@ import { PerformanceMonitorTab } from './components/PerformanceMonitorTab';
 import { StartupManagerTab } from './components/StartupManagerTab';
 import { JunkCleanerTab } from './components/JunkCleanerTab';
 import { NetworkToolkitTab } from './components/NetworkToolkitTab';
+import { RepairAndSpecsTab } from './components/RepairAndSpecsTab';
 import { ProgramUninstallerTab } from './components/ProgramUninstallerTab';
 import { PrivacyTweaksTab } from './components/PrivacyTweaksTab';
 import { SettingsModal } from './components/SettingsModal';
 import { InstallerDownloadModal } from './components/InstallerDownloadModal';
 import { OptimizePreviewModal } from './components/OptimizePreviewModal';
 import { RollbackHistoryModal } from './components/RollbackHistoryModal';
+import {
+  CommandPaletteModal,
+  type CommandPaletteAction,
+} from './components/CommandPaletteModal';
 
 const BASE_DISK_USED_GB = 248.4;
 const BASE_DISK_TOTAL_GB = 512.0;
@@ -90,8 +99,25 @@ export default function App() {
   const [installerOpen, setInstallerOpen] = useState(false);
   const [previewChecklistOpen, setPreviewChecklistOpen] = useState(false);
   const [rollbackHistoryOpen, setRollbackHistoryOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [hardwareSpecs, setHardwareSpecs] = useState<HardwareSpecsSnapshot>(() =>
+    createInitialHardwareSpecs()
+  );
+  const [isRefreshingSpecs, setIsRefreshingSpecs] = useState(false);
   const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
   const notifiedNativeRef = useRef<Record<string, number>>({});
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Window state (synced with Electron IPC when running natively)
   const [isMaximized, setIsMaximized] = useState<boolean>(() => isNativeElectron());
@@ -252,6 +278,14 @@ export default function App() {
             },
           };
         });
+      });
+    }
+
+    if (desktop.system.getHardwareSpecs) {
+      void desktop.system.getHardwareSpecs().then((liveSpecs) => {
+        if (active && liveSpecs) {
+          setHardwareSpecs(liveSpecs);
+        }
       });
     }
 
@@ -451,6 +485,13 @@ export default function App() {
   }, []);
 
   const handleSelectDnsProvider = useCallback((provider: DnsProvider) => {
+    if (window.rjspDesktop?.system.switchDnsProvider) {
+      void window.rjspDesktop.system.switchDnsProvider({
+        primary: provider.primary,
+        secondary: provider.secondary,
+        isDhcp: provider.id === 'isp-dhcp',
+      });
+    }
     setState((prev) => {
       const ts = new Date().toISOString();
       const backupEntry: BackupEntry = {
@@ -474,6 +515,9 @@ export default function App() {
   }, []);
 
   const handleFlushDns = useCallback(() => {
+    if (window.rjspDesktop?.system.flushDnsCache) {
+      void window.rjspDesktop.system.flushDnsCache();
+    }
     setState((prev) => {
       const ts = new Date().toISOString();
       const backupEntry: BackupEntry = {
@@ -493,6 +537,9 @@ export default function App() {
   }, []);
 
   const handleResetNetworkStack = useCallback(() => {
+    if (window.rjspDesktop?.system.resetNetworkStack) {
+      void window.rjspDesktop.system.resetNetworkStack();
+    }
     setState((prev) => {
       const ts = new Date().toISOString();
       const backupEntry: BackupEntry = {
@@ -507,6 +554,105 @@ export default function App() {
       return {
         ...prev,
         backups: [backupEntry, ...prev.backups].slice(0, 100),
+      };
+    });
+  }, []);
+
+  const handleRunPingSweep = useCallback(async (activeDnsHost: string): Promise<PingResult[] | null> => {
+    if (!window.rjspDesktop?.system.runPingSweep) return null;
+    return window.rjspDesktop.system.runPingSweep(activeDnsHost);
+  }, []);
+
+  const handleRefreshHardwareSpecs = useCallback(() => {
+    if (isRefreshingSpecs) return;
+    setIsRefreshingSpecs(true);
+    if (window.rjspDesktop?.system.getHardwareSpecs) {
+      void window.rjspDesktop.system
+        .getHardwareSpecs()
+        .then((live) => {
+          if (live) setHardwareSpecs(live);
+        })
+        .finally(() => setIsRefreshingSpecs(false));
+      return;
+    }
+    window.setTimeout(() => {
+      setHardwareSpecs((prev) => ({
+        ...prev,
+        collectedAt: new Date().toISOString(),
+        uptimeHours: Number((prev.uptimeHours + 0.02).toFixed(2)),
+      }));
+      setIsRefreshingSpecs(false);
+    }, 280);
+  }, [isRefreshingSpecs]);
+
+  const handleRunRepairTask = useCallback(async (taskId: RepairTaskId): Promise<RepairRunResult> => {
+    const task = REPAIR_TASKS.find((t) => t.id === taskId);
+    let result: RepairRunResult;
+
+    if (window.rjspDesktop?.system.runRepairTask) {
+      result = await window.rjspDesktop.system.runRepairTask(taskId);
+    } else {
+      await new Promise((resolve) => window.setTimeout(resolve, 650));
+      result = {
+        taskId,
+        ok: true,
+        exitCode: 0,
+        output: (task?.simulatedOutput ?? ['Repair task completed.']).join('\n'),
+        durationMs: 650,
+      };
+    }
+
+    const ts = new Date().toISOString();
+    setState((prev) => {
+      const entry: BackupEntry = {
+        id: `bk-repair-${taskId}-${ts}`,
+        timestamp: ts,
+        kind: 'system-repair',
+        title: `${result.ok ? 'Ran' : 'Attempted'} ${task?.title ?? taskId}`,
+        detail: `${task?.command ?? taskId} · ${result.ok ? 'Completed' : 'Finished with warnings'} (${(result.durationMs / 1000).toFixed(1)}s)`,
+        restorable: false,
+        restored: false,
+      };
+      return {
+        ...prev,
+        backups: [entry, ...prev.backups].slice(0, 100),
+      };
+    });
+
+    return result;
+  }, []);
+
+  const handleToggleIgnoreStartup = useCallback((id: string) => {
+    setState((prev) => {
+      const exists = prev.settings.ignoredStartupIds.includes(id);
+      const ignoredStartupIds = exists
+        ? prev.settings.ignoredStartupIds.filter((item) => item !== id)
+        : [...prev.settings.ignoredStartupIds, id];
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          ignoredStartupIds,
+        },
+      };
+    });
+  }, []);
+
+  const handleToggleIgnoreJunkCategory = useCallback((id: string) => {
+    setState((prev) => {
+      const exists = prev.settings.ignoredJunkCategoryIds.includes(id);
+      const ignoredJunkCategoryIds = exists
+        ? prev.settings.ignoredJunkCategoryIds.filter((item) => item !== id)
+        : [...prev.settings.ignoredJunkCategoryIds, id];
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          ignoredJunkCategoryIds,
+        },
+        junkCategories: exists
+          ? prev.junkCategories
+          : prev.junkCategories.map((c) => (c.id === id ? { ...c, selected: false } : c)),
       };
     });
   }, []);
@@ -622,7 +768,10 @@ export default function App() {
   const handleAutoOptimizeStartup = useCallback(() => {
     let result = { disabledCount: 0, bootSavedSeconds: 0 };
     setState((prev) => {
-      const optimized = autoOptimizeStartupItems(prev.startupItems);
+      const optimized = autoOptimizeStartupItems(
+        prev.startupItems,
+        prev.settings.ignoredStartupIds
+      );
       result = {
         disabledCount: optimized.disabledCount,
         bootSavedSeconds: optimized.bootSavedSeconds,
@@ -692,7 +841,10 @@ export default function App() {
   const handleSelectSafeJunkDefaults = useCallback(() => {
     setState((prev) => ({
       ...prev,
-      junkCategories: selectSafeJunkCategories(prev.junkCategories),
+      junkCategories: selectSafeJunkCategories(
+        prev.junkCategories,
+        prev.settings.ignoredJunkCategoryIds
+      ),
     }));
   }, []);
 
@@ -1200,6 +1352,182 @@ export default function App() {
     }
   }, [state.settings.minimizeToTray]);
 
+  const commandPaletteActions = useMemo<CommandPaletteAction[]>(() => {
+    const actions: CommandPaletteAction[] = [
+      {
+        id: 'nav-optimizer',
+        label: 'Go to System Optimizer',
+        group: 'Navigation',
+        keywords: 'home dashboard overview health',
+        icon: 'optimizer',
+        run: () => setActiveTab('optimizer'),
+      },
+      {
+        id: 'nav-monitor',
+        label: 'Go to Performance Monitor',
+        group: 'Navigation',
+        keywords: 'cpu ram gpu temp process telemetry',
+        icon: 'monitor',
+        run: () => setActiveTab('monitor'),
+      },
+      {
+        id: 'nav-startup',
+        label: 'Go to Startup Manager',
+        group: 'Navigation',
+        keywords: 'boot apps delay protect ignore',
+        icon: 'startup',
+        run: () => setActiveTab('startup'),
+      },
+      {
+        id: 'nav-junk',
+        label: 'Go to Junk Cleaner & Disk Map',
+        group: 'Navigation',
+        keywords: 'temp cache duplicate cleanup disk space',
+        icon: 'junk',
+        run: () => setActiveTab('junk'),
+      },
+      {
+        id: 'nav-network',
+        label: 'Go to Network & DNS Toolkit',
+        group: 'Navigation',
+        keywords: 'ping speed dns winsock tcp',
+        icon: 'network',
+        run: () => setActiveTab('network'),
+      },
+      {
+        id: 'nav-repair',
+        label: 'Go to Repair & Hardware Specs',
+        group: 'Navigation',
+        keywords: 'sfc dism smart drive specs cpu motherboard bios',
+        icon: 'repair',
+        run: () => setActiveTab('repair'),
+      },
+      {
+        id: 'nav-uninstaller',
+        label: 'Go to Program Uninstaller',
+        group: 'Navigation',
+        keywords: 'remove apps leftovers purge',
+        icon: 'uninstaller',
+        run: () => setActiveTab('uninstaller'),
+      },
+      {
+        id: 'nav-privacy',
+        label: 'Go to Privacy & Tweaks',
+        group: 'Navigation',
+        keywords: 'telemetry power plan appx bloatware',
+        icon: 'privacy',
+        run: () => setActiveTab('privacy'),
+      },
+      {
+        id: 'act-optimize',
+        label: 'Run Full Auto-Optimize',
+        group: 'Optimization',
+        keywords: 'clean startup ram boost one click',
+        icon: 'optimize',
+        run: () => {
+          setActiveTab('optimizer');
+          handleRunFullOptimize();
+        },
+      },
+      {
+        id: 'act-checklist',
+        label: 'Open Optimization Preview Checklist',
+        group: 'Optimization',
+        keywords: 'review select steps confirm',
+        icon: 'checklist',
+        run: () => setPreviewChecklistOpen(true),
+      },
+      {
+        id: 'act-preset-gaming',
+        label: 'Apply Preset: Gaming Boost',
+        group: 'Optimization',
+        keywords: 'fps ultimate performance latency',
+        icon: 'preset',
+        run: () => handleApplyPreset('gaming-boost'),
+      },
+      {
+        id: 'act-preset-work',
+        label: 'Apply Preset: Balanced Work',
+        group: 'Optimization',
+        keywords: 'office productivity balanced',
+        icon: 'preset',
+        run: () => handleApplyPreset('balanced-work'),
+      },
+      {
+        id: 'act-preset-battery',
+        label: 'Apply Preset: Max Battery',
+        group: 'Optimization',
+        keywords: 'power saver laptop energy',
+        icon: 'preset',
+        run: () => handleApplyPreset('max-battery'),
+      },
+      {
+        id: 'act-preset-privacy',
+        label: 'Apply Preset: Quiet & Private',
+        group: 'Optimization',
+        keywords: 'telemetry harden silent',
+        icon: 'preset',
+        run: () => handleApplyPreset('quiet-private'),
+      },
+      {
+        id: 'net-flush-dns',
+        label: 'Flush Windows DNS Cache',
+        group: 'Network & Repair',
+        keywords: 'ipconfig flushdns resolver',
+        icon: 'network',
+        run: () => {
+          handleFlushDns();
+          setActiveTab('network');
+        },
+      },
+      {
+        id: 'net-reset-stack',
+        label: 'Reset Winsock & TCP/IP Stack',
+        group: 'Network & Repair',
+        keywords: 'netsh repair network',
+        icon: 'repair',
+        run: () => {
+          handleResetNetworkStack();
+          setActiveTab('network');
+        },
+      },
+      {
+        id: 'ws-rollback',
+        label: 'Open Backup & Rollback History',
+        group: 'Workspace',
+        keywords: 'restore undo snapshots audit',
+        icon: 'history',
+        run: () => setRollbackHistoryOpen(true),
+      },
+      {
+        id: 'ws-settings',
+        label: 'Open Settings & Ignore Lists',
+        group: 'Workspace',
+        keywords: 'preferences accent alerts profile',
+        icon: 'settings',
+        run: () => setSettingsOpen(true),
+      },
+    ];
+
+    if (!isNativeElectron()) {
+      actions.push({
+        id: 'ws-installer',
+        label: 'Download Windows Build Kit (.zip)',
+        group: 'Workspace',
+        keywords: 'exe installer desktop package',
+        icon: 'installer',
+        run: () => setInstallerOpen(true),
+      });
+    }
+
+    return actions;
+  }, [
+    handleApplyPreset,
+    handleFlushDns,
+    handleResetNetworkStack,
+    handleRunFullOptimize,
+  ]);
+
   if (isClosedWeb) {
     return (
       <div
@@ -1291,6 +1619,7 @@ export default function App() {
           onToggleMaximize={handleToggleMaximize}
           onClose={handleClose}
           onOpenSettings={() => setSettingsOpen(true)}
+          onOpenCommandPalette={() => setCommandPaletteOpen(true)}
           onOpenInstaller={() => setInstallerOpen(true)}
         />
 
@@ -1398,7 +1727,9 @@ export default function App() {
             {activeTab === 'startup' && (
               <StartupManagerTab
                 items={state.startupItems}
+                ignoredStartupIds={state.settings.ignoredStartupIds}
                 onToggleItem={handleToggleStartupItem}
+                onToggleIgnoreStartup={handleToggleIgnoreStartup}
                 onAutoOptimizeStartup={handleAutoOptimizeStartup}
               />
             )}
@@ -1411,9 +1742,12 @@ export default function App() {
                 totalDiskGb={BASE_DISK_TOTAL_GB}
                 usedDiskGb={currentDiskUsedGb}
                 scanFolders={state.settings.duplicateScanFolders}
+                ignoredJunkCategoryIds={state.settings.ignoredJunkCategoryIds}
+                ignoredPathPatterns={state.settings.ignoredPathPatterns}
                 totalSpaceFreedBytes={state.metrics.totalSpaceFreedBytes}
                 quarantineToRecycleBin={state.settings.quarantineToRecycleBin}
                 onToggleCategory={handleToggleJunkCategory}
+                onToggleIgnoreJunkCategory={handleToggleIgnoreJunkCategory}
                 onSelectSafeDefaults={handleSelectSafeJunkDefaults}
                 onCleanSelected={handleCleanSelectedJunk}
                 onRescan={handleRescanJunk}
@@ -1435,6 +1769,16 @@ export default function App() {
                 onSelectDnsProvider={handleSelectDnsProvider}
                 onFlushDns={handleFlushDns}
                 onResetNetworkStack={handleResetNetworkStack}
+                onRunPingSweep={handleRunPingSweep}
+              />
+            )}
+
+            {activeTab === 'repair' && (
+              <RepairAndSpecsTab
+                specs={hardwareSpecs}
+                isRefreshingSpecs={isRefreshingSpecs}
+                onRefreshSpecs={handleRefreshHardwareSpecs}
+                onRunRepairTask={handleRunRepairTask}
               />
             )}
 
@@ -1466,15 +1810,18 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         settings={state.settings}
+        showBuildKitButton={!isNativeElectron()}
         onUpdateSettings={handleUpdateSettings}
         onResetWorkspace={handleResetWorkspace}
         onClose={() => setSettingsOpen(false)}
       />
 
-      <InstallerDownloadModal
-        open={installerOpen}
-        onClose={() => setInstallerOpen(false)}
-      />
+      {!isNativeElectron() && (
+        <InstallerDownloadModal
+          open={installerOpen}
+          onClose={() => setInstallerOpen(false)}
+        />
+      )}
 
       <OptimizePreviewModal
         open={previewChecklistOpen}
@@ -1490,6 +1837,12 @@ export default function App() {
         onRestoreBackup={handleRestoreBackup}
         onExportAuditReport={handleExportAuditReport}
         onClose={() => setRollbackHistoryOpen(false)}
+      />
+
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        actions={commandPaletteActions}
+        onClose={() => setCommandPaletteOpen(false)}
       />
     </div>
   );

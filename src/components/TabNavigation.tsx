@@ -7,6 +7,7 @@ import {
   PackageMinus,
   Shield,
   Wifi,
+  Wrench,
 } from 'lucide-react';
 import type { TabId } from '../core/types';
 
@@ -54,6 +55,11 @@ export const TabNavigation: React.FC<TabNavigationProps> = ({
       label: 'Network & DNS',
       meta: `${currentPingMs.toFixed(0)}ms`,
       icon: Wifi,
+    },
+    {
+      id: 'repair',
+      label: 'Repair & Specs',
+      icon: Wrench,
     },
     {
       id: 'uninstaller',

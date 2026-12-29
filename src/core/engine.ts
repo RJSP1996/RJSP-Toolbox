@@ -53,7 +53,10 @@ export function toggleStartupItem(items: StartupItem[], id: string): StartupItem
   return items.map((item) => (item.id === id ? { ...item, enabled: !item.enabled } : item));
 }
 
-export function autoOptimizeStartupItems(items: StartupItem[]): {
+export function autoOptimizeStartupItems(
+  items: StartupItem[],
+  ignoredIds: string[] = []
+): {
   items: StartupItem[];
   disabledIds: string[];
   disabledCount: number;
@@ -62,9 +65,15 @@ export function autoOptimizeStartupItems(items: StartupItem[]): {
   let disabledCount = 0;
   let savedMs = 0;
   const disabledIds: string[] = [];
+  const ignoredSet = new Set(ignoredIds);
 
   const next = items.map((item) => {
-    if (item.enabled && !item.essential && (item.impact === 'high' || item.impact === 'medium')) {
+    if (
+      item.enabled &&
+      !item.essential &&
+      !ignoredSet.has(item.id) &&
+      (item.impact === 'high' || item.impact === 'medium')
+    ) {
       disabledCount += 1;
       savedMs += item.bootDelayMs;
       disabledIds.push(item.id);
@@ -105,10 +114,14 @@ export function toggleJunkCategory(categories: JunkCategory[], id: string): Junk
   return categories.map((cat) => (cat.id === id ? { ...cat, selected: !cat.selected } : cat));
 }
 
-export function selectSafeJunkCategories(categories: JunkCategory[]): JunkCategory[] {
+export function selectSafeJunkCategories(
+  categories: JunkCategory[],
+  ignoredCategoryIds: string[] = []
+): JunkCategory[] {
+  const ignoredSet = new Set(ignoredCategoryIds);
   return categories.map((cat) => ({
     ...cat,
-    selected: cat.safeAutoClean && cat.sizeBytes > 0,
+    selected: cat.safeAutoClean && cat.sizeBytes > 0 && !ignoredSet.has(cat.id),
   }));
 }
 
@@ -411,6 +424,15 @@ export function parseSettingsProfile(raw: string, fallback: AppSettings): AppSet
       Array.isArray(candidate.duplicateScanFolders) && candidate.duplicateScanFolders.length > 0
         ? candidate.duplicateScanFolders.map(String)
         : DEFAULT_APP_SETTINGS.duplicateScanFolders,
+    ignoredStartupIds: Array.isArray(candidate.ignoredStartupIds)
+      ? candidate.ignoredStartupIds.map(String)
+      : fallback.ignoredStartupIds,
+    ignoredJunkCategoryIds: Array.isArray(candidate.ignoredJunkCategoryIds)
+      ? candidate.ignoredJunkCategoryIds.map(String)
+      : fallback.ignoredJunkCategoryIds,
+    ignoredPathPatterns: Array.isArray(candidate.ignoredPathPatterns)
+      ? candidate.ignoredPathPatterns.map(String)
+      : fallback.ignoredPathPatterns,
   };
 }
 
@@ -578,9 +600,15 @@ export function applyOptimizationPreset(
   });
 
   const disableSet = new Set(preset.disableStartupIds);
+  const ignoredStartupSet = new Set(state.settings.ignoredStartupIds);
   const newlyDisabledStartup: string[] = [];
   const nextStartup = state.startupItems.map((item) => {
-    if (disableSet.has(item.id) && item.enabled && !item.essential) {
+    if (
+      disableSet.has(item.id) &&
+      item.enabled &&
+      !item.essential &&
+      !ignoredStartupSet.has(item.id)
+    ) {
       newlyDisabledStartup.push(item.id);
       return { ...item, enabled: false };
     }
@@ -657,8 +685,11 @@ export function runSelectedOptimizationSteps(
   let filesRemoved = 0;
 
   if (options.cleanJunk) {
+    const ignoredJunkSet = new Set(state.settings.ignoredJunkCategoryIds);
     const safeCategories = state.junkCategories.map((c) =>
-      c.safeAutoClean && c.sizeBytes > 0 ? { ...c, selected: true } : c
+      c.safeAutoClean && c.sizeBytes > 0 && !ignoredJunkSet.has(c.id)
+        ? { ...c, selected: true }
+        : { ...c, selected: false }
     );
     const junkRes = cleanSelectedJunk(safeCategories);
     nextJunk = junkRes.categories;
@@ -672,7 +703,10 @@ export function runSelectedOptimizationSteps(
   let bootSavedSeconds = 0;
 
   if (options.optimizeStartup) {
-    const startupRes = autoOptimizeStartupItems(state.startupItems);
+    const startupRes = autoOptimizeStartupItems(
+      state.startupItems,
+      state.settings.ignoredStartupIds
+    );
     nextStartup = startupRes.items;
     disabledIds = startupRes.disabledIds;
     disabledCount = startupRes.disabledCount;

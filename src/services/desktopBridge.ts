@@ -1,14 +1,18 @@
 import { createInitialToolboxState, DEFAULT_APP_SETTINGS } from '../core/data';
 import type {
   AppxPackageItem,
+  HardwareSpecsSnapshot,
   InstalledProgram,
   JunkCategory,
   PowerPlanId,
   PowerPlanOption,
+  RepairRunResult,
+  RepairTaskId,
   ScannedFileItem,
   StartupItem,
   ToolboxState,
 } from '../core/types';
+import type { PingResult } from '../core/network';
 import type {
   DiskVolumeInfo,
   ProcessEntry,
@@ -97,6 +101,16 @@ export interface DesktopBridgeApi {
       quarantineToRecycleBin: boolean;
     }) => Promise<boolean>;
     restoreBackup?: (backupPath: string) => Promise<boolean>;
+    switchDnsProvider?: (opts: {
+      primary: string;
+      secondary: string;
+      isDhcp: boolean;
+    }) => Promise<boolean>;
+    flushDnsCache?: () => Promise<boolean>;
+    resetNetworkStack?: () => Promise<boolean>;
+    runPingSweep?: (activeDnsHost: string) => Promise<PingResult[] | null>;
+    runRepairTask?: (taskId: RepairTaskId) => Promise<RepairRunResult>;
+    getHardwareSpecs?: () => Promise<HardwareSpecsSnapshot | null>;
     showToastNotification?: (opts: { title: string; body: string }) => Promise<void>;
   };
 }
@@ -110,7 +124,10 @@ declare global {
 const STORAGE_KEY = 'rjsp-toolbox-state-v1.4.0';
 
 export function isNativeElectron(): boolean {
-  return Boolean(typeof window !== 'undefined' && window.rjspDesktop?.isNativeDesktop);
+  if (typeof window === 'undefined') return false;
+  if (window.rjspDesktop?.isNativeDesktop) return true;
+  if (typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)) return true;
+  return window.location?.protocol === 'file:';
 }
 
 export function loadPersistedState(): ToolboxState {

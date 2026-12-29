@@ -8,6 +8,7 @@ import {
   Download,
   ShieldCheck,
   ArrowRight,
+  Search,
 } from 'lucide-react';
 import { APP_VERSION } from '../core/version';
 import type { SystemHealthScore, TabId } from '../core/types';
@@ -21,6 +22,7 @@ interface TitleBarProps {
   onToggleMaximize: () => void;
   onClose: () => void;
   onOpenSettings: () => void;
+  onOpenCommandPalette: () => void;
   onOpenInstaller: () => void;
 }
 
@@ -33,6 +35,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   onToggleMaximize,
   onClose,
   onOpenSettings,
+  onOpenCommandPalette,
   onOpenInstaller,
 }) => {
   const [popoverOpen, setPopoverOpen] = useState(false);
@@ -181,6 +184,17 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             <span className="hidden sm:inline">Windows Installer</span>
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenCommandPalette}
+          aria-label="Open command palette (Ctrl+K)"
+          title="Command Palette (Ctrl+K)"
+          className="btn-press inline-flex h-7 items-center gap-1.5 rounded-md border border-[#30343D] bg-[#16181C] px-2 text-[11px] font-medium text-[#9BA1AE] hover:border-[#414754] hover:bg-[#22252C] hover:text-[#F3F4F6] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+        >
+          <Search className="h-3 w-3" aria-hidden="true" />
+          <span className="hidden md:inline font-mono text-[10px]">Ctrl+K</span>
+        </button>
 
         <button
           type="button"

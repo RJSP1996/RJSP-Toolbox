@@ -4,6 +4,7 @@ export type TabId =
   | 'startup'
   | 'junk'
   | 'network'
+  | 'repair'
   | 'uninstaller'
   | 'privacy';
 
@@ -143,7 +144,8 @@ export interface BackupEntry {
     | 'appx-remove'
     | 'power-plan'
     | 'preset-profile'
-    | 'network-dns';
+    | 'network-dns'
+    | 'system-repair';
   title: string;
   detail: string;
   targetIds?: string[];
@@ -184,6 +186,56 @@ export interface AppSettings {
   tempAlertThresholdC: number;
   scheduledCleanup: ScheduledCleanupCadence;
   duplicateScanFolders: string[];
+  ignoredStartupIds: string[];
+  ignoredJunkCategoryIds: string[];
+  ignoredPathPatterns: string[];
+}
+
+export type RepairTaskId =
+  | 'sfc-scan'
+  | 'dism-restore'
+  | 'wu-reset'
+  | 'icon-cache'
+  | 'font-cache'
+  | 'temp-spooler';
+
+export interface RepairRunResult {
+  taskId: RepairTaskId;
+  ok: boolean;
+  exitCode: number;
+  output: string;
+  durationMs: number;
+}
+
+export interface DriveSmartInfo {
+  model: string;
+  interfaceType: string;
+  mediaType: string;
+  sizeGb: number;
+  healthStatus: 'Healthy' | 'Warning' | 'Critical';
+  temperatureC?: number;
+  wearPercent?: number;
+  powerOnHours?: number;
+}
+
+export interface HardwareSpecsSnapshot {
+  hostname: string;
+  osName: string;
+  osBuild: string;
+  architecture: string;
+  uptimeHours: number;
+  cpuModel: string;
+  cpuCores: number;
+  cpuThreads: number;
+  cpuBaseGhz: number;
+  ramTotalGb: number;
+  ramSummary: string;
+  motherboard: string;
+  biosVersion: string;
+  gpuModel: string;
+  gpuVramGb: number;
+  drives: DriveSmartInfo[];
+  collectedAt: string;
 }
 
 export type OptimizationPresetId =

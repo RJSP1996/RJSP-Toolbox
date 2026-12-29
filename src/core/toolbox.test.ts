@@ -17,12 +17,14 @@ import {
   restoreSafetyBackup,
   runFullAutoOptimization,
   runSelectedOptimizationSteps,
+  selectSafeJunkCategories,
   serializeSettingsProfile,
   switchPowerPlan,
   togglePrivacyTweak,
 } from './engine';
 import { buildWindowsDnsScript, computePingSummary, DNS_PROVIDERS } from './network';
 import { buildAuditReportData, formatAuditReportText } from './report';
+import { createInitialHardwareSpecs, formatUptime, REPAIR_TASKS } from './systemInfo';
 import { APP_VERSION } from './version';
 import {
   computeNextTelemetrySample,
@@ -263,4 +265,65 @@ test('network helpers compute ping summary and generate PowerShell DNS script', 
   const script = buildWindowsDnsScript(cf);
   assert.ok(script.includes('1.1.1.1'));
   assert.ok(script.includes('ipconfig /flushdns'));
+});
+
+test('custom ignore lists protect startup items and junk categories during automation and presets', () => {
+  const initial = createInitialToolboxState();
+  const targetStartup = initial.startupItems.find((i) => !i.essential && i.enabled && i.impact !== 'low')!;
+  const startupRes = autoOptimizeStartupItems(initial.startupItems, [targetStartup.id]);
+  assert.equal(startupRes.items.find((i) => i.id === targetStartup.id)?.enabled, true);
+
+  const safeJunk = selectSafeJunkCategories(initial.junkCategories, ['jk-win-temp']);
+  assert.equal(safeJunk.find((c) => c.id === 'jk-win-temp')?.selected, false);
+
+  const stateWithIgnores = {
+    ...initial,
+    settings: {
+      ...initial.settings,
+      ignoredStartupIds: [targetStartup.id],
+      ignoredJunkCategoryIds: ['jk-win-temp'],
+      ignoredPathPatterns: ['*.bak', 'Projects\\cache'],
+    },
+  };
+
+  const presetRes = applyOptimizationPreset(stateWithIgnores, 'gaming-boost', '2026-12-28T08:00:00.000Z');
+  assert.equal(
+    presetRes.nextState.startupItems.find((i) => i.id === targetStartup.id)?.enabled,
+    true
+  );
+
+  const checklistRes = runSelectedOptimizationSteps(
+    stateWithIgnores,
+    {
+      cleanJunk: true,
+      optimizeStartup: true,
+      trimMemory: false,
+      hardenPrivacy: false,
+      flushDns: false,
+    },
+    '2026-12-28T08:05:00.000Z'
+  );
+  assert.equal(
+    checklistRes.nextState.startupItems.find((i) => i.id === targetStartup.id)?.enabled,
+    true
+  );
+  assert.ok(
+    (checklistRes.nextState.junkCategories.find((c) => c.id === 'jk-win-temp')?.sizeBytes ?? 0) > 0
+  );
+
+  const serialized = serializeSettingsProfile(stateWithIgnores.settings, APP_VERSION);
+  const parsed = parseSettingsProfile(serialized, initial.settings);
+  assert.deepEqual(parsed.ignoredStartupIds, [targetStartup.id]);
+  assert.deepEqual(parsed.ignoredJunkCategoryIds, ['jk-win-temp']);
+  assert.deepEqual(parsed.ignoredPathPatterns, ['*.bak', 'Projects\\cache']);
+});
+
+test('systemInfo provides offline repair tasks, hardware specs snapshot, and uptime formatting', () => {
+  assert.equal(REPAIR_TASKS.length, 6);
+  assert.ok(REPAIR_TASKS.every((t) => t.simulatedOutput.length > 0 && t.command.length > 0));
+  const specs = createInitialHardwareSpecs();
+  assert.ok(specs.drives.length >= 2);
+  assert.ok(specs.cpuCores > 0 && specs.ramTotalGb > 0);
+  assert.equal(formatUptime(5.5), '5h 30m');
+  assert.equal(formatUptime(26.25), '1d 2h 15m');
 });

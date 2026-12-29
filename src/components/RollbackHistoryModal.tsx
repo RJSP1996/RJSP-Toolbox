@@ -25,6 +25,7 @@ type HistoryFilter =
   | 'privacy-tweak-backup'
   | 'recycle-quarantine'
   | 'network-dns'
+  | 'system-repair'
   | 'registry-backup'
   | 'restore-point';
 
@@ -36,6 +37,7 @@ const FILTER_OPTIONS: { id: HistoryFilter; label: string }[] = [
   { id: 'privacy-tweak-backup', label: 'Privacy' },
   { id: 'recycle-quarantine', label: 'Quarantine' },
   { id: 'network-dns', label: 'Network' },
+  { id: 'system-repair', label: 'Repair' },
   { id: 'registry-backup', label: 'Registry' },
   { id: 'restore-point', label: 'Restore Pts' },
 ];
@@ -50,6 +52,7 @@ const KIND_LABELS: Record<BackupEntry['kind'], string> = {
   'power-plan': 'Power Plan',
   'preset-profile': 'Preset Profile',
   'network-dns': 'Network & DNS',
+  'system-repair': 'System Repair',
 };
 
 export const RollbackHistoryModal: React.FC<RollbackHistoryModalProps> = ({

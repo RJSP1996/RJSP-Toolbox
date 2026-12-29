@@ -6,7 +6,10 @@ import {
   BUILD_KIT_FILENAME,
   INSTALLER_EXE_FILENAME,
 } from '../core/version';
-import { downloadBuildKitArchive } from '../services/downloadBuildKit';
+import {
+  downloadBuildKitArchive,
+  getDirectBuildKitUrl,
+} from '../services/downloadBuildKit';
 
 interface InstallerDownloadModalProps {
   open: boolean;
@@ -18,22 +21,38 @@ export const InstallerDownloadModal: React.FC<InstallerDownloadModalProps> = ({
   onClose,
 }) => {
   const [isDownloading, setIsDownloading] = useState(false);
-  const [downloadDone, setDownloadDone] = useState(false);
+  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
   if (!open) return null;
 
+  const directUrl = getDirectBuildKitUrl();
+
   const handleDownload = async () => {
     if (isDownloading) return;
     setIsDownloading(true);
+    setDownloadStatus(null);
     setDownloadError(null);
 
-    const ok = await downloadBuildKitArchive();
+    const res = await downloadBuildKitArchive();
     setIsDownloading(false);
-    if (ok) {
-      setDownloadDone(true);
+    if (res.ok) {
+      if (res.method === 'direct') {
+        setDownloadStatus(
+          `Direct download initiated for ${BUILD_KIT_FILENAME}. If your browser blocked it inside the preview frame, use the direct link below.`
+        );
+      } else {
+        const sizeLabel = res.sizeBytes
+          ? ` (${(res.sizeBytes / 1024).toFixed(0)} KB)`
+          : '';
+        setDownloadStatus(`Download started for ${BUILD_KIT_FILENAME}${sizeLabel}.`);
+      }
     } else {
-      setDownloadError('Could not download the Build Kit archive. Verify the app dev/build server.');
+      setDownloadError(
+        res.error
+          ? `Could not download the Build Kit archive: ${res.error}`
+          : 'Could not download the Build Kit archive. Use the direct download link below.'
+      );
     }
   };
 
@@ -118,46 +137,66 @@ export const InstallerDownloadModal: React.FC<InstallerDownloadModalProps> = ({
             </div>
           </div>
 
-          {downloadDone && (
+          {downloadStatus && (
             <div
-              className="flex items-center gap-2 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-3.5 py-2.5 text-xs text-[#A7F3D0]"
+              className="flex items-start gap-2 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-3.5 py-2.5 text-xs text-[#A7F3D0]"
               aria-live="polite"
             >
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
-              <span>Download started for {BUILD_KIT_FILENAME}.</span>
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+              <span>{downloadStatus}</span>
             </div>
           )}
 
           {downloadError && (
-            <div className="rounded-lg border border-[#542D30] bg-[#2A191B] px-3.5 py-2.5 text-xs text-[#FCA5A5]">
-              {downloadError}
+            <div
+              role="alert"
+              className="space-y-1.5 rounded-lg border border-[#542D30] bg-[#2A191B] px-3.5 py-2.5 text-xs text-[#FCA5A5]"
+            >
+              <div>{downloadError}</div>
+              <a
+                href={directUrl}
+                download={BUILD_KIT_FILENAME}
+                className="inline-flex items-center gap-1.5 font-medium text-[#FDE68A] underline hover:text-white"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Try direct download ({BUILD_KIT_FILENAME})</span>
+              </a>
             </div>
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2.5 border-t border-[#2C2F37] px-5 py-3.5">
-          <button
-            type="button"
-            onClick={onClose}
-            className="btn-press rounded-md border border-[#343842] bg-[#262930] px-3.5 py-1.5 text-xs font-medium text-[#D1D5DB] hover:bg-[#2E323B]"
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[#2C2F37] px-5 py-3.5">
+          <a
+            href={directUrl}
+            download={BUILD_KIT_FILENAME}
+            className="text-[11px] font-medium text-[#9BA1AE] hover:text-[var(--accent-text)] hover:underline"
           >
-            Close
-          </button>
-          <button
-            type="button"
-            disabled={isDownloading}
-            onClick={handleDownload}
-            className="btn-press inline-flex items-center gap-2 rounded-md bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
-          >
-            {isDownloading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            <span>
-              {isDownloading ? 'Preparing Archive...' : `Download Build Kit (v${APP_VERSION})`}
-            </span>
-          </button>
+            Direct ZIP link
+          </a>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="btn-press rounded-md border border-[#343842] bg-[#262930] px-3.5 py-1.5 text-xs font-medium text-[#D1D5DB] hover:bg-[#2E323B]"
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              disabled={isDownloading}
+              onClick={handleDownload}
+              className="btn-press inline-flex items-center gap-2 rounded-md bg-[var(--accent-primary)] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60"
+            >
+              {isDownloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>
+                {isDownloading ? 'Preparing Archive...' : `Download Build Kit (v${APP_VERSION})`}
+              </span>
+            </button>
+          </div>
         </div>
       </div>
     </div>

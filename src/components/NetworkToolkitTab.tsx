@@ -36,6 +36,7 @@ interface NetworkToolkitTabProps {
   onSelectDnsProvider: (provider: DnsProvider) => void;
   onFlushDns: () => void;
   onResetNetworkStack: () => void;
+  onRunPingSweep?: (activeDnsHost: string) => Promise<PingResult[] | null>;
 }
 
 export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
@@ -47,6 +48,7 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
   onSelectDnsProvider,
   onFlushDns,
   onResetNetworkStack,
+  onRunPingSweep,
 }) => {
   const [pingResults, setPingResults] = useState<PingResult[]>(() =>
     runSimulatedPingBatch(activeDnsProviderId, false)
@@ -91,9 +93,34 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
 
   const scriptPreview = useMemo(() => buildWindowsDnsScript(activeProvider), [activeProvider]);
 
-  const handleRunPingTest = (flushedOverride = dnsFlushed, providerId = activeDnsProviderId) => {
+  const handleRunPingTest = async (
+    flushedOverride = dnsFlushed,
+    providerId = activeDnsProviderId
+  ) => {
     if (isPinging) return;
     setIsPinging(true);
+    const provider = DNS_PROVIDERS.find((p) => p.id === providerId) ?? DNS_PROVIDERS[0];
+    const targetHost = provider.id === 'isp-dhcp' ? '1.1.1.1' : provider.primary;
+
+    if (onRunPingSweep) {
+      try {
+        const liveResults = await onRunPingSweep(targetHost);
+        if (liveResults && liveResults.length > 0) {
+          setPingResults(liveResults);
+          setIsPinging(false);
+          const activeTarget = liveResults.find((r) => r.targetId === 'dns-active');
+          if (activeTarget) {
+            setStatusBanner(
+              `Live PowerShell ping sweep completed · Active DNS (${activeTarget.host}) averaged ${activeTarget.avgMs.toFixed(1)} ms (${activeTarget.jitterMs.toFixed(1)} ms jitter).`
+            );
+          }
+          return;
+        }
+      } catch {
+        // Fall through to offline diagnostic sweep
+      }
+    }
+
     window.setTimeout(() => {
       const next = runSimulatedPingBatch(providerId, flushedOverride, new Date().toISOString());
       setPingResults(next);

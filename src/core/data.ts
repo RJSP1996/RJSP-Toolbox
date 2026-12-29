@@ -16,6 +16,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   tempAlertThresholdC: 82,
   scheduledCleanup: 'daily',
   duplicateScanFolders: ['%USERPROFILE%\\Downloads', '%USERPROFILE%\\Desktop'],
+  ignoredStartupIds: [],
+  ignoredJunkCategoryIds: [],
+  ignoredPathPatterns: [],
 };
 
 export function createInitialToolboxState(): ToolboxState {

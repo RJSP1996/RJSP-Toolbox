@@ -37,6 +37,13 @@ const api: DesktopBridgeApi = {
     applyPrivacyTweak: (opts) => ipcRenderer.invoke('sys:apply-privacy-tweak', opts),
     removeAppxPackage: (packageFullName) => ipcRenderer.invoke('sys:remove-appx', packageFullName),
     uninstallProgram: (opts) => ipcRenderer.invoke('sys:uninstall-program', opts),
+    restoreBackup: (backupPath) => ipcRenderer.invoke('sys:restore-backup', backupPath),
+    switchDnsProvider: (opts) => ipcRenderer.invoke('sys:switch-dns', opts),
+    flushDnsCache: () => ipcRenderer.invoke('sys:flush-dns'),
+    resetNetworkStack: () => ipcRenderer.invoke('sys:reset-network-stack'),
+    runPingSweep: (activeDnsHost) => ipcRenderer.invoke('sys:ping-sweep', activeDnsHost),
+    runRepairTask: (taskId) => ipcRenderer.invoke('sys:run-repair-task', taskId),
+    getHardwareSpecs: () => ipcRenderer.invoke('sys:hardware-specs'),
     showToastNotification: (opts) => ipcRenderer.invoke('sys:toast', opts),
   },
 };

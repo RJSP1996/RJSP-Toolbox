@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Zap, CheckCircle2, Lock } from 'lucide-react';
+import { Search, Zap, CheckCircle2, Lock, Shield, ShieldCheck } from 'lucide-react';
 import {
   calculateStartupSummary,
   filterStartupItems,
@@ -9,18 +9,23 @@ import type { StartupImpact, StartupItem } from '../core/types';
 
 interface StartupManagerTabProps {
   items: StartupItem[];
+  ignoredStartupIds: string[];
   onToggleItem: (id: string) => void;
+  onToggleIgnoreStartup: (id: string) => void;
   onAutoOptimizeStartup: () => { disabledCount: number; bootSavedSeconds: number };
 }
 
 export const StartupManagerTab: React.FC<StartupManagerTabProps> = ({
   items,
+  ignoredStartupIds,
   onToggleItem,
+  onToggleIgnoreStartup,
   onAutoOptimizeStartup,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | StartupImpact | 'enabled' | 'disabled'>('all');
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const ignoredSet = useMemo(() => new Set(ignoredStartupIds), [ignoredStartupIds]);
 
   const summary = useMemo(() => calculateStartupSummary(items), [items]);
   const filteredItems = useMemo(
@@ -31,11 +36,13 @@ export const StartupManagerTab: React.FC<StartupManagerTabProps> = ({
   const handleAutoOptimize = () => {
     const res = onAutoOptimizeStartup();
     if (res.disabledCount > 0) {
+      const protectedNote =
+        ignoredStartupIds.length > 0 ? ` (${ignoredStartupIds.length} protected item(s) skipped)` : '';
       setBannerMessage(
-        `Backed up and disabled ${res.disabledCount} high/medium-impact startup apps, saving ${res.bootSavedSeconds}s boot time.`
+        `Backed up and disabled ${res.disabledCount} high/medium-impact startup apps, saving ${res.bootSavedSeconds}s boot time${protectedNote}.`
       );
     } else {
-      setBannerMessage('All non-essential high-impact startup apps are already disabled.');
+      setBannerMessage('All unprotected non-essential high-impact startup apps are already disabled.');
     }
   };
 
@@ -150,63 +157,97 @@ export const StartupManagerTab: React.FC<StartupManagerTabProps> = ({
             No startup entries match your current filter.
           </div>
         ) : (
-          filteredItems.map((item) => (
-            <div
-              key={item.id}
-              className="flex flex-col gap-3 px-4 py-3.5 hover:bg-[#22252B] sm:flex-row sm:items-center sm:justify-between"
-            >
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-[#F3F4F6]">{item.name}</span>
-                  <span className="text-xs text-[#888E9B]">· {item.publisher}</span>
-                  {item.essential && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#93C5FD]">
-                      <Lock className="h-3 w-3" aria-hidden="true" />
-                      Core
-                    </span>
-                  )}
-                </div>
-                <div className="font-mono text-[11px] text-[#7C8290] truncate">{item.location}</div>
-              </div>
-
-              <div className="flex items-center justify-between gap-4 sm:justify-end shrink-0">
-                <div className="text-right font-mono text-xs tabular-nums">
-                  <div
-                    className={
-                      item.impact === 'high'
-                        ? 'text-[#FBBF24]'
-                        : item.impact === 'medium'
-                          ? 'text-[#E5E7EB]'
-                          : 'text-[#34D399]'
-                    }
-                  >
-                    {item.impact === 'high' ? 'High' : item.impact === 'medium' ? 'Medium' : 'Low'}{' '}
-                    impact
+          filteredItems.map((item) => {
+            const isProtected = ignoredSet.has(item.id);
+            return (
+              <div
+                key={item.id}
+                className="flex flex-col gap-3 px-4 py-3.5 hover:bg-[#22252B] sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-medium text-[#F3F4F6]">{item.name}</span>
+                    <span className="text-xs text-[#888E9B]">· {item.publisher}</span>
+                    {item.essential && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#93C5FD]">
+                        <Lock className="h-3 w-3" aria-hidden="true" />
+                        Core
+                      </span>
+                    )}
+                    {isProtected && !item.essential && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#34D399]">
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                        Protected
+                      </span>
+                    )}
                   </div>
-                  <div className="text-[11px] text-[#888E9B]">{formatBootDelay(item.bootDelayMs)}</div>
+                  <div className="font-mono text-[11px] text-[#7C8290] truncate">{item.location}</div>
                 </div>
 
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={item.enabled}
-                  aria-label={`Toggle ${item.name} startup launch`}
-                  onClick={() => onToggleItem(item.id)}
-                  className={`btn-press relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] ${
-                    item.enabled
-                      ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]'
-                      : 'border-[#3B3F4A] bg-[#262930]'
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-4 w-4 rounded-full bg-white transition-transform duration-150 ${
-                      item.enabled ? 'translate-x-5' : 'translate-x-1'
+                <div className="flex items-center justify-between gap-3 sm:justify-end shrink-0">
+                  {!item.essential && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleIgnoreStartup(item.id)}
+                      aria-pressed={isProtected}
+                      title={
+                        isProtected
+                          ? 'Protected from Auto-Optimize and presets (click to unprotect)'
+                          : 'Protect this item from Auto-Optimize and presets'
+                      }
+                      className={`btn-press inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap ${
+                        isProtected
+                          ? 'border-[#2F3B36] bg-[#1C2622] text-[#34D399]'
+                          : 'border-[#2E3138] bg-[#181A1E] text-[#888E9B] hover:border-[#3B3F4A] hover:text-[#D1D5DB]'
+                      }`}
+                    >
+                      {isProtected ? (
+                        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                      ) : (
+                        <Shield className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      <span>{isProtected ? 'Protected' : 'Protect'}</span>
+                    </button>
+                  )}
+
+                  <div className="text-right font-mono text-xs tabular-nums min-w-[78px]">
+                    <div
+                      className={
+                        item.impact === 'high'
+                          ? 'text-[#FBBF24]'
+                          : item.impact === 'medium'
+                            ? 'text-[#E5E7EB]'
+                            : 'text-[#34D399]'
+                      }
+                    >
+                      {item.impact === 'high' ? 'High' : item.impact === 'medium' ? 'Medium' : 'Low'}{' '}
+                      impact
+                    </div>
+                    <div className="text-[11px] text-[#888E9B]">{formatBootDelay(item.bootDelayMs)}</div>
+                  </div>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={item.enabled}
+                    aria-label={`Toggle ${item.name} startup launch`}
+                    onClick={() => onToggleItem(item.id)}
+                    className={`btn-press relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] ${
+                      item.enabled
+                        ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]'
+                        : 'border-[#3B3F4A] bg-[#262930]'
                     }`}
-                  />
-                </button>
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 rounded-full bg-white transition-transform duration-150 ${
+                        item.enabled ? 'translate-x-5' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>

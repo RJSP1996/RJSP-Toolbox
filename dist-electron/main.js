@@ -34,6 +34,33 @@ var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
 var import_node_util = require("node:util");
+
+// src/core/network.ts
+function computePingSummary(targetId, label, host, samples, packetLossPercent = 0, timestamp = (/* @__PURE__ */ new Date()).toISOString()) {
+  const safe = samples.length > 0 ? samples : [0];
+  const minMs = Number(Math.min(...safe).toFixed(1));
+  const maxMs = Number(Math.max(...safe).toFixed(1));
+  const avgMs = Number((safe.reduce((a, b) => a + b, 0) / safe.length).toFixed(1));
+  let jitterTotal = 0;
+  for (let i = 1; i < safe.length; i += 1) {
+    jitterTotal += Math.abs(safe[i] - safe[i - 1]);
+  }
+  const jitterMs = safe.length > 1 ? Number((jitterTotal / (safe.length - 1)).toFixed(1)) : 0;
+  return {
+    targetId,
+    label,
+    host,
+    avgMs,
+    minMs,
+    maxMs,
+    jitterMs,
+    packetLossPercent,
+    samples: safe.map((v) => Number(v.toFixed(1))),
+    timestamp
+  };
+}
+
+// electron/windowsBackend.ts
 var execFileAsync = (0, import_node_util.promisify)(import_node_child_process.execFile);
 var PRIORITY_PS_MAP = {
   "Below Normal": "BelowNormal",
@@ -680,6 +707,247 @@ async function syncWindowsLoginStartup(launchAtStartupMinimized) {
   } catch {
   }
 }
+var IPV4_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+async function switchDnsProviderWindows(primary, secondary, isDhcp) {
+  if (process.platform !== "win32") return false;
+  try {
+    if (isDhcp) {
+      await runPowerShell(
+        `Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ResetServerAddresses; ipconfig /flushdns | Out-Null`,
+        12e3
+      );
+      return true;
+    }
+    if (!IPV4_REGEX.test(primary) || !IPV4_REGEX.test(secondary)) {
+      return false;
+    }
+    await runPowerShell(
+      `$adapters = Get-NetAdapter | Where-Object Status -eq 'Up'; foreach ($a in $adapters) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('${primary}','${secondary}') }; ipconfig /flushdns | Out-Null`,
+      12e3
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function flushDnsCacheWindows() {
+  if (process.platform !== "win32") return false;
+  try {
+    await execFileAsync("ipconfig.exe", ["/flushdns"], {
+      timeout: 8e3,
+      windowsHide: true
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function resetNetworkStackWindows() {
+  if (process.platform !== "win32") return false;
+  try {
+    await runPowerShell(
+      `netsh winsock reset | Out-Null; netsh int ip reset | Out-Null; ipconfig /flushdns | Out-Null`,
+      2e4
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function runPingSweepWindows(activeDnsHost) {
+  if (process.platform !== "win32") return null;
+  const safeDns = IPV4_REGEX.test(activeDnsHost) ? activeDnsHost : "1.1.1.1";
+  const ps = `
+$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1).NextHop
+if (-not $gw) { $gw = '127.0.0.1' }
+$targets = @(
+  @{ id = 'gateway'; label = 'Local Gateway'; host = $gw },
+  @{ id = 'dns-active'; label = 'Active DNS'; host = '${safeDns}' },
+  @{ id = 'cloudflare-edge'; label = 'Cloudflare Edge'; host = '1.1.1.1' },
+  @{ id = 'google-edge'; label = 'Google Edge'; host = '8.8.8.8' }
+)
+$results = foreach ($t in $targets) {
+  $replies = @(Test-Connection -ComputerName $t.host -Count 4 -ErrorAction SilentlyContinue | ForEach-Object { [double]$_.ResponseTime })
+  $loss = [math]::Round(((4 - $replies.Count) / 4) * 100, 0)
+  [PSCustomObject]@{
+    targetId = $t.id
+    label = $t.label
+    host = $t.host
+    samples = $replies
+    loss = $loss
+  }
+}
+@($results) | ConvertTo-Json -Depth 4 -Compress
+`;
+  try {
+    const out = await runPowerShell(ps, 2e4);
+    if (!out) return null;
+    const raw = JSON.parse(out);
+    const ts = (/* @__PURE__ */ new Date()).toISOString();
+    return raw.map(
+      (r) => computePingSummary(
+        r.targetId,
+        r.label,
+        r.host,
+        Array.isArray(r.samples) && r.samples.length > 0 ? r.samples : [0],
+        r.loss ?? 0,
+        ts
+      )
+    );
+  } catch {
+    return null;
+  }
+}
+async function restoreBackupWindows(backupPath) {
+  if (process.platform !== "win32") return false;
+  if (!backupPath || typeof backupPath !== "string") return false;
+  const resolved = import_node_path.default.resolve(backupPath);
+  if (!resolved.toLowerCase().endsWith(".reg") || !import_node_fs.default.existsSync(resolved)) {
+    return false;
+  }
+  try {
+    await execFileAsync("reg.exe", ["import", resolved], {
+      timeout: 15e3,
+      windowsHide: true
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function runRepairTaskWindows(taskId) {
+  const start = Date.now();
+  if (process.platform !== "win32") {
+    return {
+      taskId,
+      ok: false,
+      exitCode: 1,
+      output: "Native Windows repair execution is available in the desktop app.",
+      durationMs: Date.now() - start
+    };
+  }
+  let ps = "";
+  let timeoutMs = 12e4;
+  switch (taskId) {
+    case "sfc-scan":
+      ps = `sfc /scannow 2>&1 | Out-String`;
+      timeoutMs = 3e5;
+      break;
+    case "dism-restore":
+      ps = `DISM /Online /Cleanup-Image /RestoreHealth 2>&1 | Out-String`;
+      timeoutMs = 3e5;
+      break;
+    case "wu-reset":
+      ps = `
+Stop-Service -Name wuauserv,bits -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "$env:SystemRoot\\SoftwareDistribution\\Download\\*" -Recurse -Force -ErrorAction SilentlyContinue
+Start-Service -Name bits,wuauserv -ErrorAction SilentlyContinue
+"Windows Update cache reset completed."
+`;
+      timeoutMs = 6e4;
+      break;
+    case "icon-cache":
+      ps = `
+Remove-Item -Path "$env:LOCALAPPDATA\\Microsoft\\Windows\\Explorer\\iconcache_*.db" -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "$env:LOCALAPPDATA\\Microsoft\\Windows\\Explorer\\thumbcache_*.db" -Force -ErrorAction SilentlyContinue
+"Explorer icon & thumbnail cache cleared."
+`;
+      timeoutMs = 3e4;
+      break;
+    case "font-cache":
+      ps = `
+Stop-Service -Name FontCache -Force -ErrorAction SilentlyContinue
+Start-Service -Name FontCache -ErrorAction SilentlyContinue
+"FontCache service restarted."
+`;
+      timeoutMs = 3e4;
+      break;
+    case "temp-spooler":
+      ps = `
+Stop-Service -Name Spooler -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "$env:SystemRoot\\System32\\spool\\PRINTERS\\*" -Force -ErrorAction SilentlyContinue
+Start-Service -Name Spooler -ErrorAction SilentlyContinue
+"Print Spooler queue cleared and restarted."
+`;
+      timeoutMs = 3e4;
+      break;
+  }
+  try {
+    const out = await runPowerShell(ps, timeoutMs);
+    return {
+      taskId,
+      ok: true,
+      exitCode: 0,
+      output: out || "Completed with no console output.",
+      durationMs: Date.now() - start
+    };
+  } catch (err) {
+    return {
+      taskId,
+      ok: false,
+      exitCode: 1,
+      output: err instanceof Error ? err.message : "Repair command failed (Administrator privileges may be required).",
+      durationMs: Date.now() - start
+    };
+  }
+}
+async function getHardwareSpecsWindows() {
+  if (process.platform !== "win32") return null;
+  const ps = `
+$os = Get-CimInstance Win32_OperatingSystem
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$gpu = Get-CimInstance Win32_VideoController | Select-Object -First 1
+$board = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+$bios = Get-CimInstance Win32_BIOS | Select-Object -First 1
+$sticks = @(Get-CimInstance Win32_PhysicalMemory -ErrorAction SilentlyContinue)
+$ramSpeed = if ($sticks.Count -gt 0 -and $sticks[0].Speed) { "$($sticks[0].Speed) MT/s" } else { "System Memory" }
+$ramTotalGb = [math]::Round($os.TotalVisibleMemorySize / 1MB, 1)
+$uptimeHrs = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
+$disks = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
+  $rel = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue
+  [PSCustomObject]@{
+    model = [string]$_.FriendlyName
+    interfaceType = [string]$_.BusType
+    mediaType = [string]$_.MediaType
+    sizeGb = [math]::Round($_.Size / 1GB, 0)
+    healthStatus = if ($_.HealthStatus -eq 'Healthy') { 'Healthy' } elseif ($_.HealthStatus -eq 'Warning') { 'Warning' } else { 'Critical' }
+    temperatureC = if ($rel -and $rel.Temperature) { [int]$rel.Temperature } else { $null }
+    wearPercent = if ($rel -and $null -ne $rel.Wear) { [int]$rel.Wear } else { $null }
+    powerOnHours = if ($rel -and $rel.PowerOnHours) { [int]$rel.PowerOnHours } else { $null }
+  }
+})
+[PSCustomObject]@{
+  hostname = $env:COMPUTERNAME
+  osName = [string]$os.Caption
+  osBuild = "$($os.Version) \xB7 Build $($os.BuildNumber)"
+  architecture = [string]$os.OSArchitecture
+  uptimeHours = $uptimeHrs
+  cpuModel = [string]$cpu.Name
+  cpuCores = [int]$cpu.NumberOfCores
+  cpuThreads = [int]$cpu.NumberOfLogicalProcessors
+  cpuBaseGhz = [math]::Round($cpu.MaxClockSpeed / 1000, 2)
+  ramTotalGb = $ramTotalGb
+  ramSummary = "$($sticks.Count) stick(s) \xB7 $ramTotalGb GB @ $ramSpeed"
+  motherboard = "$($board.Manufacturer) $($board.Product)".Trim()
+  biosVersion = [string]$bios.SMBIOSBIOSVersion
+  gpuModel = if ($gpu.Name) { [string]$gpu.Name } else { 'Windows Display Adapter' }
+  gpuVramGb = if ($gpu.AdapterRAM -gt 0) { [math]::Round($gpu.AdapterRAM / 1GB, 1) } else { 0 }
+  drives = $disks
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+  try {
+    const out = await runPowerShell(ps, 12e3);
+    if (!out) return null;
+    const data = JSON.parse(out);
+    return {
+      ...data,
+      drives: Array.isArray(data.drives) ? data.drives : [],
+      collectedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+  } catch {
+    return null;
+  }
+}
 
 // electron/main.ts
 var mainWindow = null;
@@ -933,6 +1201,25 @@ if (!gotSingleLock) {
       async (_ev, packageFullName) => removeAppxPackageWindows(packageFullName)
     );
     import_electron.ipcMain.handle("sys:uninstall-program", async (_ev, opts) => uninstallProgramWindows(opts));
+    import_electron.ipcMain.handle(
+      "sys:restore-backup",
+      async (_ev, backupPath) => restoreBackupWindows(backupPath)
+    );
+    import_electron.ipcMain.handle(
+      "sys:switch-dns",
+      async (_ev, opts) => switchDnsProviderWindows(opts.primary, opts.secondary, opts.isDhcp)
+    );
+    import_electron.ipcMain.handle("sys:flush-dns", async () => flushDnsCacheWindows());
+    import_electron.ipcMain.handle("sys:reset-network-stack", async () => resetNetworkStackWindows());
+    import_electron.ipcMain.handle(
+      "sys:ping-sweep",
+      async (_ev, activeDnsHost) => runPingSweepWindows(activeDnsHost)
+    );
+    import_electron.ipcMain.handle(
+      "sys:run-repair-task",
+      async (_ev, taskId) => runRepairTaskWindows(taskId)
+    );
+    import_electron.ipcMain.handle("sys:hardware-specs", async () => getHardwareSpecsWindows());
     import_electron.ipcMain.handle("sys:toast", async (_ev, opts) => {
       if (import_electron.Notification.isSupported()) {
         new import_electron.Notification({

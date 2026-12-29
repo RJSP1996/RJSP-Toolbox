@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { X, RotateCcw, Check, Download, Loader2, Upload, FileDown } from 'lucide-react';
+import { X, RotateCcw, Check, Download, Loader2, Upload, FileDown, Plus, Trash2, Shield } from 'lucide-react';
 import { parseSettingsProfile, serializeSettingsProfile } from '../core/engine';
 import { triggerTextFileDownload } from '../core/report';
 import { APP_VERSION } from '../core/version';
@@ -9,6 +9,7 @@ import type { AccentTheme, AppSettings } from '../core/types';
 interface SettingsModalProps {
   open: boolean;
   settings: AppSettings;
+  showBuildKitButton?: boolean;
   onUpdateSettings: (partial: Partial<AppSettings>) => void;
   onResetWorkspace: () => void;
   onClose: () => void;
@@ -24,11 +25,13 @@ const ACCENT_OPTIONS: { id: AccentTheme; label: string; swatch: string }[] = [
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   settings,
+  showBuildKitButton = true,
   onUpdateSettings,
   onResetWorkspace,
   onClose,
 }) => {
   const [isDownloading, setIsDownloading] = useState(false);
+  const [newPatternInput, setNewPatternInput] = useState('');
   const [profileStatus, setProfileStatus] = useState<{
     type: 'ok' | 'err';
     text: string;
@@ -37,11 +40,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  const handleAddIgnorePattern = () => {
+    const trimmed = newPatternInput.trim();
+    if (!trimmed) return;
+    if (settings.ignoredPathPatterns.includes(trimmed)) {
+      setNewPatternInput('');
+      return;
+    }
+    onUpdateSettings({
+      ignoredPathPatterns: [...settings.ignoredPathPatterns, trimmed],
+    });
+    setNewPatternInput('');
+  };
+
+  const handleRemoveIgnorePattern = (pattern: string) => {
+    onUpdateSettings({
+      ignoredPathPatterns: settings.ignoredPathPatterns.filter((p) => p !== pattern),
+    });
+  };
+
   const handleDownloadKit = async () => {
     if (isDownloading) return;
     setIsDownloading(true);
-    await downloadBuildKitArchive();
+    const res = await downloadBuildKitArchive();
     setIsDownloading(false);
+    if (res.ok) {
+      setProfileStatus({
+        type: 'ok',
+        text: `Download started for RJSP-Toolbox-BuildKit-v${APP_VERSION}.zip${res.sizeBytes ? ` (${(res.sizeBytes / 1024).toFixed(0)} KB)` : ''}.`,
+      });
+    } else {
+      setProfileStatus({
+        type: 'err',
+        text: res.error ?? 'Could not download Build Kit archive.',
+      });
+    }
   };
 
   const handleExportProfile = () => {
@@ -308,6 +341,100 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Custom Ignore Lists */}
+          <div className="space-y-3 rounded-lg border border-[#2C2F37] bg-[#1A1C20] px-4 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Shield className="h-3.5 w-3.5 text-[#34D399]" aria-hidden="true" />
+                <span className="text-xs font-semibold text-[#D1D5DB]">
+                  Custom Ignore Lists
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#888E9B]">
+                <span>
+                  Startup protected:{' '}
+                  <strong className="font-mono text-[#E5E7EB]">
+                    {settings.ignoredStartupIds.length}
+                  </strong>
+                  {settings.ignoredStartupIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ ignoredStartupIds: [] })}
+                      className="ml-1.5 text-[var(--accent-text)] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </span>
+                <span>
+                  Junk ignored:{' '}
+                  <strong className="font-mono text-[#E5E7EB]">
+                    {settings.ignoredJunkCategoryIds.length}
+                  </strong>
+                  {settings.ignoredJunkCategoryIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ ignoredJunkCategoryIds: [] })}
+                      className="ml-1.5 text-[var(--accent-text)] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-[#888E9B]">
+              Excluded startup items and junk categories are skipped by Auto-Optimize, Safe Defaults, and presets. Add custom path patterns (e.g. <span className="font-mono text-[#CBD5E1]">*.bak</span> or <span className="font-mono text-[#CBD5E1]">C:\Projects\cache</span>) to flag protected files.
+            </p>
+
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={newPatternInput}
+                onChange={(e) => setNewPatternInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddIgnorePattern();
+                  }
+                }}
+                placeholder="Add path or extension pattern (e.g. *.iso, Projects\)"
+                aria-label="Add custom ignore path pattern"
+                className="h-8 flex-1 rounded-md border border-[#2E3138] bg-[#16171A] px-2.5 font-mono text-xs text-[#F3F4F6] placeholder-[#6E7480] focus:border-[var(--accent-primary)] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleAddIgnorePattern}
+                className="btn-press inline-flex h-8 items-center gap-1 rounded-md border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add</span>
+              </button>
+            </div>
+
+            {settings.ignoredPathPatterns.length > 0 && (
+              <div className="space-y-1.5">
+                {settings.ignoredPathPatterns.map((pattern) => (
+                  <div
+                    key={pattern}
+                    className="flex items-center justify-between gap-2 rounded-md border border-[#2B2E36] bg-[#16171A] px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="truncate font-mono text-[#D1D5DB]">{pattern}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveIgnorePattern(pattern)}
+                      aria-label={`Remove ignore pattern ${pattern}`}
+                      className="text-[#7C8290] hover:text-[#FCA5A5]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* Exportable / Importable Settings & Safety Profile */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#2C2F37] bg-[#1A1C20] px-4 py-3">
             <div>
@@ -374,19 +501,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <span>Reset Diagnostic Data</span>
             </button>
 
-            <button
-              type="button"
-              disabled={isDownloading}
-              onClick={handleDownloadKit}
-              className="btn-press inline-flex items-center gap-1.5 rounded-md border border-[#343842] bg-[#1A1C20] px-3 py-1.5 text-xs font-medium text-[#E5E7EB] hover:bg-[#262930] disabled:opacity-60"
-            >
-              {isDownloading ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)]" aria-hidden="true" />
-              ) : (
-                <Download className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
-              )}
-              <span>{isDownloading ? 'Downloading...' : `Build Kit v${APP_VERSION}`}</span>
-            </button>
+            {showBuildKitButton && (
+              <button
+                type="button"
+                disabled={isDownloading}
+                onClick={handleDownloadKit}
+                className="btn-press inline-flex items-center gap-1.5 rounded-md border border-[#343842] bg-[#1A1C20] px-3 py-1.5 text-xs font-medium text-[#E5E7EB] hover:bg-[#262930] disabled:opacity-60"
+              >
+                {isDownloading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)]" aria-hidden="true" />
+                ) : (
+                  <Download className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
+                )}
+                <span>{isDownloading ? 'Downloading...' : `Build Kit v${APP_VERSION}`}</span>
+              </button>
+            )}
           </div>
 
           <button

@@ -9,6 +9,8 @@ import {
   FolderSearch,
   Copy,
   HardDrive,
+  Shield,
+  ShieldOff,
 } from 'lucide-react';
 import { calculateJunkSummary, formatBytes } from '../core/engine';
 import type { InstalledProgram, JunkCategory, ScannedFileItem, TabId } from '../core/types';
@@ -21,9 +23,12 @@ interface JunkCleanerTabProps {
   totalDiskGb: number;
   usedDiskGb: number;
   scanFolders: string[];
+  ignoredJunkCategoryIds: string[];
+  ignoredPathPatterns: string[];
   totalSpaceFreedBytes: number;
   quarantineToRecycleBin: boolean;
   onToggleCategory: (id: string) => void;
+  onToggleIgnoreJunkCategory: (id: string) => void;
   onSelectSafeDefaults: () => void;
   onCleanSelected: () => { cleanedBytes: number; filesRemoved: number };
   onRescan: () => void;
@@ -48,9 +53,12 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
   totalDiskGb,
   usedDiskGb,
   scanFolders,
+  ignoredJunkCategoryIds,
+  ignoredPathPatterns,
   totalSpaceFreedBytes,
   quarantineToRecycleBin,
   onToggleCategory,
+  onToggleIgnoreJunkCategory,
   onSelectSafeDefaults,
   onCleanSelected,
   onRescan,
@@ -65,7 +73,20 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
   const [isDeepScanning, setIsDeepScanning] = useState(false);
   const [cleanResultBanner, setCleanResultBanner] = useState<string | null>(null);
 
+  const ignoredSet = useMemo(() => new Set(ignoredJunkCategoryIds), [ignoredJunkCategoryIds]);
   const summary = useMemo(() => calculateJunkSummary(categories), [categories]);
+
+  const matchesIgnoredPattern = (fullPath: string): boolean => {
+    if (ignoredPathPatterns.length === 0) return false;
+    const lowerPath = fullPath.toLowerCase();
+    return ignoredPathPatterns.some((raw) => {
+      const pattern = raw.trim().toLowerCase();
+      if (!pattern) return false;
+      if (pattern.startsWith('*.')) return lowerPath.endsWith(pattern.slice(1));
+      return lowerPath.includes(pattern);
+    });
+  };
+
   const duplicateFiles = useMemo(
     () => scannedFiles.filter((f) => f.kind === 'duplicate'),
     [scannedFiles]
@@ -246,11 +267,12 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
       <div className="divide-y divide-[#262930] overflow-hidden rounded-xl border border-[#2E3138] bg-[#1C1E22]">
         {categories.map((cat) => {
           const isEmpty = cat.sizeBytes === 0;
+          const isIgnored = ignoredSet.has(cat.id);
           return (
             <div
               key={cat.id}
               className={`flex flex-col gap-3 px-4 py-3.5 transition-colors hover:bg-[#22252B] sm:flex-row sm:items-center sm:justify-between ${
-                isEmpty ? 'opacity-65' : ''
+                isEmpty || isIgnored ? 'opacity-65' : ''
               }`}
             >
               <div className="flex items-start gap-3 min-w-0">
@@ -259,7 +281,7 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
                   role="checkbox"
                   aria-checked={cat.selected}
                   aria-label={`Select ${cat.name}`}
-                  disabled={isEmpty}
+                  disabled={isEmpty || isIgnored}
                   onClick={() => onToggleCategory(cat.id)}
                   className="btn-press mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--accent-text)] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
                 >
@@ -278,6 +300,11 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
                         · Manual confirmation
                       </span>
                     )}
+                    {isIgnored && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#FBBF24]">
+                        · Ignored by auto-clean
+                      </span>
+                    )}
                     {isEmpty && (
                       <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#34D399]">
                         · Clean
@@ -291,8 +318,31 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-4 pl-8 sm:justify-end sm:pl-0 shrink-0">
-                <div className="text-right">
+              <div className="flex items-center justify-between gap-3 pl-8 sm:justify-end sm:pl-0 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => onToggleIgnoreJunkCategory(cat.id)}
+                  aria-pressed={isIgnored}
+                  title={
+                    isIgnored
+                      ? 'Excluded from Safe Defaults and Auto-Optimize (click to include)'
+                      : 'Exclude this category from Safe Defaults and Auto-Optimize'
+                  }
+                  className={`btn-press inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium whitespace-nowrap ${
+                    isIgnored
+                      ? 'border-[#4D3B1E] bg-[#261F13] text-[#FBBF24]'
+                      : 'border-[#2E3138] bg-[#181A1E] text-[#888E9B] hover:border-[#3B3F4A] hover:text-[#D1D5DB]'
+                  }`}
+                >
+                  {isIgnored ? (
+                    <ShieldOff className="h-3 w-3" aria-hidden="true" />
+                  ) : (
+                    <Shield className="h-3 w-3" aria-hidden="true" />
+                  )}
+                  <span>{isIgnored ? 'Ignored' : 'Ignore'}</span>
+                </button>
+
+                <div className="text-right min-w-[78px]">
                   <div className="font-mono text-sm font-semibold tabular-nums text-[#F3F4F6]">
                     {formatBytes(cat.sizeBytes)}
                   </div>
@@ -382,54 +432,64 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
               No duplicate or oversized files remaining in the selected folders.
             </div>
           ) : (
-            scannedFiles.map((file) => (
-              <div
-                key={file.id}
-                className="flex flex-col gap-3 px-4 py-3 hover:bg-[#22252B] sm:flex-row sm:items-center sm:justify-between"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#F3F4F6]">
-                    {file.kind === 'duplicate' ? (
-                      <Copy className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-hidden="true" />
-                    ) : (
-                      <HardDrive
-                        className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]"
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span>{file.name}</span>
-                    <span
-                      className={`text-[11px] font-normal ${
-                        file.kind === 'duplicate' ? 'text-[#FBBF24]' : 'text-[#9BA1AE]'
-                      }`}
-                    >
-                      ·{' '}
-                      {file.kind === 'duplicate'
-                        ? `Exact duplicate (${file.duplicateCount ?? 2} copies · ${file.hashGroup})`
-                        : 'Large file (>100 MB)'}
-                    </span>
+            scannedFiles.map((file) => {
+              const pathIgnored = matchesIgnoredPattern(file.fullPath);
+              return (
+                <div
+                  key={file.id}
+                  className={`flex flex-col gap-3 px-4 py-3 hover:bg-[#22252B] sm:flex-row sm:items-center sm:justify-between ${
+                    pathIgnored ? 'opacity-60' : ''
+                  }`}
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[#F3F4F6]">
+                      {file.kind === 'duplicate' ? (
+                        <Copy className="h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+                      ) : (
+                        <HardDrive
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>{file.name}</span>
+                      <span
+                        className={`text-[11px] font-normal ${
+                          file.kind === 'duplicate' ? 'text-[#FBBF24]' : 'text-[#9BA1AE]'
+                        }`}
+                      >
+                        ·{' '}
+                        {file.kind === 'duplicate'
+                          ? `Exact duplicate (${file.duplicateCount ?? 2} copies · ${file.hashGroup})`
+                          : 'Large file (>100 MB)'}
+                      </span>
+                      {pathIgnored && (
+                        <span className="text-[11px] font-medium text-[#34D399]">
+                          · Matches Ignore Rule
+                        </span>
+                      )}
+                    </div>
+                    <div className="font-mono text-[11px] text-[#6E7480] truncate">
+                      {file.fullPath} · Modified {file.modifiedDate}
+                    </div>
                   </div>
-                  <div className="font-mono text-[11px] text-[#6E7480] truncate">
-                    {file.fullPath} · Modified {file.modifiedDate}
-                  </div>
-                </div>
 
-                <div className="flex items-center justify-between gap-4 sm:justify-end shrink-0">
-                  <span className="font-mono text-xs font-semibold tabular-nums text-[#F3F4F6]">
-                    {formatBytes(file.sizeBytes)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleQuarantineFile(file.id)}
-                    aria-label={`Quarantine ${file.name}`}
-                    className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] whitespace-nowrap"
-                  >
-                    <Trash2 className="h-3.5 w-3.5 text-[#FCA5A5]" aria-hidden="true" />
-                    <span>Quarantine</span>
-                  </button>
+                  <div className="flex items-center justify-between gap-4 sm:justify-end shrink-0">
+                    <span className="font-mono text-xs font-semibold tabular-nums text-[#F3F4F6]">
+                      {formatBytes(file.sizeBytes)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleQuarantineFile(file.id)}
+                      aria-label={`Quarantine ${file.name}`}
+                      className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] whitespace-nowrap"
+                    >
+                      <Trash2 className="h-3.5 w-3.5 text-[#FCA5A5]" aria-hidden="true" />
+                      <span>Quarantine</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </section>

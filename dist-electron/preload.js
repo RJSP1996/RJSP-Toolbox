@@ -38,6 +38,13 @@ var api = {
     applyPrivacyTweak: (opts) => import_electron.ipcRenderer.invoke("sys:apply-privacy-tweak", opts),
     removeAppxPackage: (packageFullName) => import_electron.ipcRenderer.invoke("sys:remove-appx", packageFullName),
     uninstallProgram: (opts) => import_electron.ipcRenderer.invoke("sys:uninstall-program", opts),
+    restoreBackup: (backupPath) => import_electron.ipcRenderer.invoke("sys:restore-backup", backupPath),
+    switchDnsProvider: (opts) => import_electron.ipcRenderer.invoke("sys:switch-dns", opts),
+    flushDnsCache: () => import_electron.ipcRenderer.invoke("sys:flush-dns"),
+    resetNetworkStack: () => import_electron.ipcRenderer.invoke("sys:reset-network-stack"),
+    runPingSweep: (activeDnsHost) => import_electron.ipcRenderer.invoke("sys:ping-sweep", activeDnsHost),
+    runRepairTask: (taskId) => import_electron.ipcRenderer.invoke("sys:run-repair-task", taskId),
+    getHardwareSpecs: () => import_electron.ipcRenderer.invoke("sys:hardware-specs"),
     showToastNotification: (opts) => import_electron.ipcRenderer.invoke("sys:toast", opts)
   }
 };

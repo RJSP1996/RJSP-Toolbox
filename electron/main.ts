@@ -10,18 +10,25 @@ import {
 } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { PowerPlanId, StartupItem } from '../src/core/types';
+import type { PowerPlanId, RepairTaskId, StartupItem } from '../src/core/types';
 import type { ProcessPriorityClass } from '../src/core/telemetry';
 import {
   applyPrivacyTweakWindows,
   collectLiveTelemetry,
+  flushDnsCacheWindows,
+  getHardwareSpecsWindows,
   getInitialNativeSnapshot,
   killProcessWindows,
   quarantinePathsWindows,
   removeAppxPackageWindows,
+  resetNetworkStackWindows,
+  restoreBackupWindows,
+  runPingSweepWindows,
+  runRepairTaskWindows,
   scanLargeAndDuplicateFilesNative,
   scanLiveJunkCategories,
   setProcessPriorityWindows,
+  switchDnsProviderWindows,
   switchPowerPlanWindows,
   syncWindowsLoginStartup,
   toggleStartupRegistryWindows,
@@ -322,6 +329,23 @@ if (!gotSingleLock) {
       removeAppxPackageWindows(packageFullName)
     );
     ipcMain.handle('sys:uninstall-program', async (_ev, opts) => uninstallProgramWindows(opts));
+    ipcMain.handle('sys:restore-backup', async (_ev, backupPath: string) =>
+      restoreBackupWindows(backupPath)
+    );
+    ipcMain.handle(
+      'sys:switch-dns',
+      async (_ev, opts: { primary: string; secondary: string; isDhcp: boolean }) =>
+        switchDnsProviderWindows(opts.primary, opts.secondary, opts.isDhcp)
+    );
+    ipcMain.handle('sys:flush-dns', async () => flushDnsCacheWindows());
+    ipcMain.handle('sys:reset-network-stack', async () => resetNetworkStackWindows());
+    ipcMain.handle('sys:ping-sweep', async (_ev, activeDnsHost: string) =>
+      runPingSweepWindows(activeDnsHost)
+    );
+    ipcMain.handle('sys:run-repair-task', async (_ev, taskId: RepairTaskId) =>
+      runRepairTaskWindows(taskId)
+    );
+    ipcMain.handle('sys:hardware-specs', async () => getHardwareSpecsWindows());
     ipcMain.handle('sys:toast', async (_ev, opts: { title: string; body: string }) => {
       if (Notification.isSupported()) {
         new Notification({
