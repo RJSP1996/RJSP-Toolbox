@@ -1394,7 +1394,7 @@ function Test-MissingTargetPath([string]$rawPath) {
 }
 
 function Add-RegIssue($hive, $regPath, $valName, $kind, $cat, $risk, $title, $detail, $targetPath, $selected) {
-  if ($issues.Count -ge 150) { return }
+  if ($issues.Count -ge 500) { return }
   $keySig = "$hive|$regPath|$valName|$kind"
   if (-not $seen.Add($keySig)) { return }
   $bytes = [System.Text.Encoding]::UTF8.GetBytes($keySig)
@@ -1667,81 +1667,88 @@ async function cleanRegistryIssuesWindows(opts) {
   }));
   const tmpJsonPath = import_node_path.default.join(
     import_node_os.default.tmpdir(),
-    `rjsp-reg-clean-${Date.now()}-${import_node_crypto.default.randomBytes(4).toString("hex")}.json`
+    `rjsp-reg-clean-${Date.now()}-${import_node_crypto.default.randomBytes(4).toString("hex")}.ndjson`
   );
-  import_node_fs.default.writeFileSync(tmpJsonPath, JSON.stringify(slimTargets), "utf-8");
+  import_node_fs.default.writeFileSync(tmpJsonPath, slimTargets.map((t) => JSON.stringify(t)).join("\n"), "utf-8");
   const escapedJsonPath = tmpJsonPath.replace(/'/g, "''");
   const ps = `
 $isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$rawJson = [System.IO.File]::ReadAllText('${escapedJsonPath}', [System.Text.Encoding]::UTF8)
-$targets = @($rawJson | ConvertFrom-Json)
+$lines = [System.IO.File]::ReadAllLines('${escapedJsonPath}', [System.Text.Encoding]::UTF8)
 $cleanedIds = [System.Collections.Generic.List[string]]::new()
 $failedList = [System.Collections.Generic.List[object]]::new()
 
-foreach ($item in $targets) {
+foreach ($line in $lines) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $item = $line | ConvertFrom-Json
+  $itemId = [string]$item.id
+  $itemHive = [string]$item.hive
+  $itemPath = [string]$item.registryPath
+  $itemVal = [string]$item.valueName
+  $itemKind = [string]$item.kind
+
   try {
-    $root = if ($item.hive -eq 'HKLM') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
-    if ($item.kind -eq 'value') {
-      $rk = $root.OpenSubKey($item.registryPath, $true)
+    $root = if ($itemHive -eq 'HKLM') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
+    if ($itemKind -eq 'value') {
+      $rk = $root.OpenSubKey($itemPath, $true)
       if (-not $rk) {
-        $check = $root.OpenSubKey($item.registryPath, $false)
+        $check = $root.OpenSubKey($itemPath, $false)
         if (-not $check) {
-          $cleanedIds.Add([string]$item.id)
+          $cleanedIds.Add($itemId)
         } else {
           $check.Close()
           $errText = if ($isElevated) {
-            "Protected registry key (ACL denied write even as Administrator): $($item.hive)\\$($item.registryPath)"
+            "Protected registry key (ACL denied write even as Administrator): $itemHive\\$itemPath"
           } else {
-            "Access denied opening $($item.hive)\\$($item.registryPath) for writing (try Run as Administrator)."
+            "Access denied opening $itemHive\\$itemPath for writing (try Run as Administrator)."
           }
-          $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = $errText })
+          $failedList.Add([PSCustomObject]@{ id = $itemId; error = $errText })
         }
         continue
       }
 
-      $exactName = $rk.GetValueNames() | Where-Object { $_ -ieq $item.valueName } | Select-Object -First 1
+      $exactName = $rk.GetValueNames() | Where-Object { $_ -ieq $itemVal } | Select-Object -First 1
       if ($null -ne $exactName) {
         $rk.DeleteValue([string]$exactName, $true)
       }
       $rk.Close()
 
       # Re-verify deletion against live registry
-      $verifyKey = $root.OpenSubKey($item.registryPath, $false)
+      $verifyKey = $root.OpenSubKey($itemPath, $false)
       $stillThere = $false
       if ($verifyKey) {
-        $stillThere = @($verifyKey.GetValueNames() | Where-Object { $_ -ieq $item.valueName }).Count -gt 0
+        $stillThere = @($verifyKey.GetValueNames() | Where-Object { $_ -ieq $itemVal }).Count -gt 0
         $verifyKey.Close()
       }
       if ($stillThere) {
-        $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Verification failed: value still present in Windows Registry.' })
+        $failedList.Add([PSCustomObject]@{ id = $itemId; error = 'Verification failed: value still present in Windows Registry.' })
       } else {
-        $cleanedIds.Add([string]$item.id)
+        $cleanedIds.Add($itemId)
       }
-    } elseif ($item.kind -eq 'key') {
-      $existingKey = $root.OpenSubKey($item.registryPath, $false)
+    } elseif ($itemKind -eq 'key') {
+      $existingKey = $root.OpenSubKey($itemPath, $false)
       if ($existingKey) {
         $existingKey.Close()
-        $root.DeleteSubKeyTree($item.registryPath)
+        $root.DeleteSubKeyTree($itemPath)
       }
       # Re-verify key no longer exists
-      $verifyKey = $root.OpenSubKey($item.registryPath, $false)
+      $verifyKey = $root.OpenSubKey($itemPath, $false)
       if ($verifyKey) {
         $verifyKey.Close()
-        $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Verification failed: key still exists after deletion.' })
+        $failedList.Add([PSCustomObject]@{ id = $itemId; error = 'Verification failed: key still exists after deletion.' })
       } else {
-        $cleanedIds.Add([string]$item.id)
+        $cleanedIds.Add($itemId)
       }
     }
   } catch {
     $msg = $_.Exception.Message
     if ($msg -match 'Requested registry access is not allowed|UnauthorizedAccess') {
       if ($isElevated) {
-        $msg = "Protected registry ACL denied modification even as Administrator: $($item.hive)\\$($item.registryPath)"
+        $msg = "Protected registry ACL denied modification even as Administrator: $itemHive\\$itemPath"
       } else {
-        $msg = "Administrator privileges required to modify $($item.hive)\\$($item.registryPath)"
+        $msg = "Administrator privileges required to modify $itemHive\\$itemPath"
       }
     }
-    $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = $msg })
+    $failedList.Add([PSCustomObject]@{ id = $itemId; error = $msg })
   }
 }
 
