@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Cpu,
+  DatabaseZap,
   FolderTree,
   Gauge,
   History,
@@ -29,6 +30,7 @@ interface SidebarNavigationProps {
   runningServicesCount: number;
   wingetUpdatesCount: number;
   reclaimableJunkLabel: string;
+  registryIssuesCount: number;
   currentPingMs: number;
   installedAppsCount: number;
   appxCount: number;
@@ -59,6 +61,7 @@ export const SidebarNavigation: React.FC<SidebarNavigationProps> = ({
   runningServicesCount,
   wingetUpdatesCount,
   reclaimableJunkLabel,
+  registryIssuesCount,
   currentPingMs,
   installedAppsCount,
   appxCount,
@@ -111,6 +114,13 @@ export const SidebarNavigation: React.FC<SidebarNavigationProps> = ({
           label: 'Junk Cleaner',
           meta: reclaimableJunkLabel,
           icon: Trash2,
+        },
+        {
+          id: 'registry',
+          label: 'Registry Cleaner',
+          meta: registryIssuesCount > 0 ? String(registryIssuesCount) : undefined,
+          badgeAlert: registryIssuesCount > 0,
+          icon: DatabaseZap,
         },
         {
           id: 'storage',
@@ -190,7 +200,7 @@ export const SidebarNavigation: React.FC<SidebarNavigationProps> = ({
       <aside
         aria-label="RJSP Toolbox navigation sidebar"
         className={`hidden md:flex shrink-0 flex-col border-r border-[#2C2F36] bg-[#181A1E] transition-[width] duration-150 ${
-          collapsed ? 'w-[64px]' : 'w-[236px]'
+          collapsed ? 'w-[60px]' : 'w-[216px] lg:w-[236px]'
         }`}
       >
         <div className="flex items-center justify-between border-b border-[#262930] px-3 py-2.5">

@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Bell, X } from 'lucide-react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bell, Loader2, X } from 'lucide-react';
 import { createInitialToolboxState } from './core/data';
 import {
   appendHealthSnapshot,
@@ -27,6 +27,13 @@ import {
   togglePrivacyTweak,
   toggleStartupItem,
 } from './core/engine';
+import {
+  applyRegistryCleanResult,
+  createInitialRegistryIssues,
+  selectAllRegistryIssues,
+  selectSafeRegistryIssues,
+  toggleRegistryIssueSelection,
+} from './core/registry';
 import {
   applyWingetUpgrades,
   buildChecklistDryRunDiffs,
@@ -74,6 +81,7 @@ import type {
   OptimizationSummary,
   PowerPlanId,
   PowerShellSnippet,
+  RegistryCleanResult,
   RepairRunResult,
   RepairTaskId,
   ScannedFileItem,
@@ -95,26 +103,62 @@ import {
 import { TitleBar } from './components/TitleBar';
 import { SidebarNavigation } from './components/SidebarNavigation';
 import { SystemOptimizerTab } from './components/SystemOptimizerTab';
-import { PerformanceMonitorTab } from './components/PerformanceMonitorTab';
-import { StartupManagerTab } from './components/StartupManagerTab';
-import { ServicesAndTasksTab } from './components/ServicesAndTasksTab';
-import { WingetManagerTab } from './components/WingetManagerTab';
-import { JunkCleanerTab } from './components/JunkCleanerTab';
-import { StorageAnalyzerTab } from './components/StorageAnalyzerTab';
-import { ScriptRunnerTab } from './components/ScriptRunnerTab';
-import { NetworkToolkitTab } from './components/NetworkToolkitTab';
-import { RepairAndSpecsTab } from './components/RepairAndSpecsTab';
-import { ProgramUninstallerTab } from './components/ProgramUninstallerTab';
-import { PrivacyTweaksTab } from './components/PrivacyTweaksTab';
-import { SettingsModal } from './components/SettingsModal';
-import { InstallerDownloadModal } from './components/InstallerDownloadModal';
-import { OptimizePreviewModal } from './components/OptimizePreviewModal';
-import { DryRunDiffModal } from './components/DryRunDiffModal';
-import { RollbackHistoryModal } from './components/RollbackHistoryModal';
-import {
-  CommandPaletteModal,
-  type CommandPaletteAction,
-} from './components/CommandPaletteModal';
+import type { CommandPaletteAction } from './components/CommandPaletteModal';
+
+const PerformanceMonitorTab = lazy(() =>
+  import('./components/PerformanceMonitorTab').then((m) => ({ default: m.PerformanceMonitorTab }))
+);
+const StartupManagerTab = lazy(() =>
+  import('./components/StartupManagerTab').then((m) => ({ default: m.StartupManagerTab }))
+);
+const ServicesAndTasksTab = lazy(() =>
+  import('./components/ServicesAndTasksTab').then((m) => ({ default: m.ServicesAndTasksTab }))
+);
+const WingetManagerTab = lazy(() =>
+  import('./components/WingetManagerTab').then((m) => ({ default: m.WingetManagerTab }))
+);
+const JunkCleanerTab = lazy(() =>
+  import('./components/JunkCleanerTab').then((m) => ({ default: m.JunkCleanerTab }))
+);
+const RegistryCleanerTab = lazy(() =>
+  import('./components/RegistryCleanerTab').then((m) => ({ default: m.RegistryCleanerTab }))
+);
+const StorageAnalyzerTab = lazy(() =>
+  import('./components/StorageAnalyzerTab').then((m) => ({ default: m.StorageAnalyzerTab }))
+);
+const ScriptRunnerTab = lazy(() =>
+  import('./components/ScriptRunnerTab').then((m) => ({ default: m.ScriptRunnerTab }))
+);
+const NetworkToolkitTab = lazy(() =>
+  import('./components/NetworkToolkitTab').then((m) => ({ default: m.NetworkToolkitTab }))
+);
+const RepairAndSpecsTab = lazy(() =>
+  import('./components/RepairAndSpecsTab').then((m) => ({ default: m.RepairAndSpecsTab }))
+);
+const ProgramUninstallerTab = lazy(() =>
+  import('./components/ProgramUninstallerTab').then((m) => ({ default: m.ProgramUninstallerTab }))
+);
+const PrivacyTweaksTab = lazy(() =>
+  import('./components/PrivacyTweaksTab').then((m) => ({ default: m.PrivacyTweaksTab }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const InstallerDownloadModal = lazy(() =>
+  import('./components/InstallerDownloadModal').then((m) => ({ default: m.InstallerDownloadModal }))
+);
+const OptimizePreviewModal = lazy(() =>
+  import('./components/OptimizePreviewModal').then((m) => ({ default: m.OptimizePreviewModal }))
+);
+const DryRunDiffModal = lazy(() =>
+  import('./components/DryRunDiffModal').then((m) => ({ default: m.DryRunDiffModal }))
+);
+const RollbackHistoryModal = lazy(() =>
+  import('./components/RollbackHistoryModal').then((m) => ({ default: m.RollbackHistoryModal }))
+);
+const CommandPaletteModal = lazy(() =>
+  import('./components/CommandPaletteModal').then((m) => ({ default: m.CommandPaletteModal }))
+);
 
 const BASE_DISK_USED_GB = 248.4;
 const BASE_DISK_TOTAL_GB = 512.0;
@@ -122,7 +166,10 @@ const BASE_DISK_TOTAL_GB = 512.0;
 export default function App() {
   const [state, setState] = useState<ToolboxState>(() => loadPersistedState());
   const [activeTab, setActiveTab] = useState<TabId>('optimizer');
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 1180 : false
+  );
+  const manualSidebarOverrideRef = useRef(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [installerOpen, setInstallerOpen] = useState(false);
   const [previewChecklistOpen, setPreviewChecklistOpen] = useState(false);
@@ -148,6 +195,23 @@ export default function App() {
   const [dismissedAlertIds, setDismissedAlertIds] = useState<string[]>([]);
   const notifiedNativeRef = useRef<Record<string, number>>({});
   const autoRemediatedAtRef = useRef<Record<string, number>>({});
+
+  // Auto-adapt sidebar layout smoothly when monitor resolution, DPI scaling, or window width changes
+  useEffect(() => {
+    let resizeRaf = 0;
+    const onResize = () => {
+      if (manualSidebarOverrideRef.current) return;
+      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
+      resizeRaf = window.requestAnimationFrame(() => {
+        setSidebarCollapsed(window.innerWidth < 1180);
+      });
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (resizeRaf) window.cancelAnimationFrame(resizeRaf);
+    };
+  }, []);
 
   // Global Ctrl+K / Cmd+K shortcut for Command Palette
   useEffect(() => {
@@ -302,59 +366,62 @@ export default function App() {
       }));
     });
 
-    if (desktop.system.getInitialState) {
-      void desktop.system.getInitialState().then((nativeSnap) => {
-        if (!active || !nativeSnap) return;
-        setState((prev) => {
-          const nextStartup =
-            nativeSnap.startupItems && nativeSnap.startupItems.length > 0
-              ? nativeSnap.startupItems
-              : prev.startupItems;
-          const nextJunk =
-            nativeSnap.junkCategories && nativeSnap.junkCategories.length > 0
-              ? nativeSnap.junkCategories
-              : prev.junkCategories;
-          const nextPrograms =
-            nativeSnap.programs && nativeSnap.programs.length > 0
-              ? nativeSnap.programs
-              : prev.programs;
-          const nextPlans =
-            nativeSnap.powerPlans && nativeSnap.powerPlans.length > 0
-              ? nativeSnap.powerPlans
-              : prev.powerPlans;
-          const nextAppx =
-            nativeSnap.appxPackages && nativeSnap.appxPackages.length > 0
-              ? nativeSnap.appxPackages
-              : prev.appxPackages;
-          const nextBoot = calculateEstimatedBootSeconds(nextStartup);
-          return {
-            ...prev,
-            startupItems: nextStartup,
-            junkCategories: nextJunk,
-            programs: nextPrograms,
-            powerPlans: nextPlans,
-            appxPackages: nextAppx,
-            metrics: {
-              ...prev.metrics,
-              memoryTotalGb: nativeSnap.metrics?.memoryTotalGb ?? prev.metrics.memoryTotalGb,
-              memoryUsedGb: nativeSnap.metrics?.memoryUsedGb ?? prev.metrics.memoryUsedGb,
-              estimatedBootSeconds: nextBoot,
-            },
-          };
+    const startupTimer = window.setTimeout(() => {
+      if (desktop.system.getInitialState) {
+        void desktop.system.getInitialState().then((nativeSnap) => {
+          if (!active || !nativeSnap) return;
+          setState((prev) => {
+            const nextStartup =
+              nativeSnap.startupItems && nativeSnap.startupItems.length > 0
+                ? nativeSnap.startupItems
+                : prev.startupItems;
+            const nextJunk =
+              nativeSnap.junkCategories && nativeSnap.junkCategories.length > 0
+                ? nativeSnap.junkCategories
+                : prev.junkCategories;
+            const nextPrograms =
+              nativeSnap.programs && nativeSnap.programs.length > 0
+                ? nativeSnap.programs
+                : prev.programs;
+            const nextPlans =
+              nativeSnap.powerPlans && nativeSnap.powerPlans.length > 0
+                ? nativeSnap.powerPlans
+                : prev.powerPlans;
+            const nextAppx =
+              nativeSnap.appxPackages && nativeSnap.appxPackages.length > 0
+                ? nativeSnap.appxPackages
+                : prev.appxPackages;
+            const nextBoot = calculateEstimatedBootSeconds(nextStartup);
+            return {
+              ...prev,
+              startupItems: nextStartup,
+              junkCategories: nextJunk,
+              programs: nextPrograms,
+              powerPlans: nextPlans,
+              appxPackages: nextAppx,
+              metrics: {
+                ...prev.metrics,
+                memoryTotalGb: nativeSnap.metrics?.memoryTotalGb ?? prev.metrics.memoryTotalGb,
+                memoryUsedGb: nativeSnap.metrics?.memoryUsedGb ?? prev.metrics.memoryUsedGb,
+                estimatedBootSeconds: nextBoot,
+              },
+            };
+          });
         });
-      });
-    }
+      }
 
-    if (desktop.system.getHardwareSpecs) {
-      void desktop.system.getHardwareSpecs().then((liveSpecs) => {
-        if (active && liveSpecs) {
-          setHardwareSpecs(liveSpecs);
-        }
-      });
-    }
+      if (desktop.system.getHardwareSpecs) {
+        void desktop.system.getHardwareSpecs().then((liveSpecs) => {
+          if (active && liveSpecs) {
+            setHardwareSpecs(liveSpecs);
+          }
+        });
+      }
+    }, 80);
 
     return () => {
       active = false;
+      window.clearTimeout(startupTimer);
       unsubMax();
       unsubSched?.();
     };
@@ -1140,6 +1207,122 @@ export default function App() {
       junkCategories: rescanJunkCategories(prev.junkCategories),
     }));
   }, []);
+
+  // --- Windows Registry Cleaner Handlers (real verification, never faked) ---
+  const handleToggleRegistryIssue = useCallback((id: string) => {
+    setState((prev) => ({
+      ...prev,
+      registryIssues: toggleRegistryIssueSelection(prev.registryIssues, id),
+    }));
+  }, []);
+
+  const handleSelectSafeRegistryIssues = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      registryIssues: selectSafeRegistryIssues(prev.registryIssues),
+    }));
+  }, []);
+
+  const handleSelectAllRegistryIssues = useCallback((selected: boolean) => {
+    setState((prev) => ({
+      ...prev,
+      registryIssues: selectAllRegistryIssues(prev.registryIssues, selected),
+    }));
+  }, []);
+
+  const handleScanRegistryIssues = useCallback(async (): Promise<number> => {
+    if (window.rjspDesktop?.system.scanRegistryIssues) {
+      const liveIssues = await window.rjspDesktop.system.scanRegistryIssues();
+      if (Array.isArray(liveIssues)) {
+        setState((prev) => ({ ...prev, registryIssues: liveIssues }));
+        return liveIssues.length;
+      }
+      return state.registryIssues.length;
+    }
+    await new Promise((r) => window.setTimeout(r, 220));
+    const sample = createInitialRegistryIssues();
+    setState((prev) => ({ ...prev, registryIssues: sample }));
+    return sample.length;
+  }, [state.registryIssues.length]);
+
+  const handleCleanRegistryIssues = useCallback(async (): Promise<RegistryCleanResult> => {
+    const selectedIssues = state.registryIssues.filter((i) => i.selected);
+    if (selectedIssues.length === 0) {
+      return {
+        mode: isNativeElectron() ? 'native' : 'preview',
+        cleanedIds: [],
+        failed: [],
+        verifiedAt: new Date().toISOString(),
+      };
+    }
+
+    if (window.rjspDesktop?.system.cleanRegistryIssues) {
+      const result = await window.rjspDesktop.system.cleanRegistryIssues({
+        issues: selectedIssues,
+        backupRegistry: state.settings.backupRegistryOnChange,
+      });
+
+      setState((prev) => {
+        const nextIssues = applyRegistryCleanResult(
+          prev.registryIssues,
+          result.cleanedIds,
+          result.failed
+        );
+        const ts = result.verifiedAt || new Date().toISOString();
+        const backupEntry: BackupEntry = {
+          id: `bk-regclean-${ts}`,
+          timestamp: ts,
+          kind: 'registry-clean',
+          title: `Cleaned ${result.cleanedIds.length} Windows Registry Entry/Entries`,
+          detail:
+            result.failed.length > 0
+              ? `Verified ${result.cleanedIds.length} removed · ${result.failed.length} failed (elevation/permission error)${result.backupPath ? ` · Backup: ${result.backupPath}` : ''}`
+              : `Verified ${result.cleanedIds.length} removed from HKCU/HKLM${result.backupPath ? ` · Backup: ${result.backupPath}` : ''}`,
+          backupPath: result.backupPath,
+          restorable: Boolean(result.backupPath),
+          restored: false,
+        };
+        return {
+          ...prev,
+          registryIssues: nextIssues,
+          backups:
+            result.cleanedIds.length > 0 || result.backupPath
+              ? [backupEntry, ...prev.backups].slice(0, 100)
+              : prev.backups,
+        };
+      });
+
+      return result;
+    }
+
+    // Browser preview mode: clearly marked as preview-only (never fakes native Windows cleaning)
+    await new Promise((r) => window.setTimeout(r, 260));
+    const verifiedAt = new Date().toISOString();
+    const cleanedIds = selectedIssues.map((i) => i.id);
+    setState((prev) => {
+      const nextIssues = applyRegistryCleanResult(prev.registryIssues, cleanedIds, []);
+      const backupEntry: BackupEntry = {
+        id: `bk-regclean-prev-${verifiedAt}`,
+        timestamp: verifiedAt,
+        kind: 'registry-clean',
+        title: `[Preview] Cleared ${cleanedIds.length} Sample Registry Entry/Entries`,
+        detail: 'Browser preview simulation only (no live Windows Registry modified).',
+        restorable: false,
+        restored: false,
+      };
+      return {
+        ...prev,
+        registryIssues: nextIssues,
+        backups: [backupEntry, ...prev.backups].slice(0, 100),
+      };
+    });
+    return {
+      mode: 'preview',
+      cleanedIds,
+      failed: [],
+      verifiedAt,
+    };
+  }, [state.registryIssues, state.settings.backupRegistryOnChange]);
 
   const handleToggleScanFolder = useCallback((folder: string) => {
     setState((prev) => {
@@ -2040,6 +2223,14 @@ export default function App() {
         run: () => setActiveTab('junk'),
       },
       {
+        id: 'nav-registry',
+        label: 'Go to Windows Registry Cleaner',
+        group: 'Navigation',
+        keywords: 'registry hkcu hklm muicache appcompat backup reg clean',
+        icon: 'registry',
+        run: () => setActiveTab('registry'),
+      },
+      {
         id: 'nav-storage',
         label: 'Go to Interactive Storage Treemap',
         group: 'Navigation',
@@ -2286,15 +2477,15 @@ export default function App() {
     <div
       data-accent={state.settings.accent}
       data-theme={state.settings.themeMode}
-      className={`flex h-screen w-screen flex-col overflow-hidden bg-[#121316] ${
-        nativeWindowMode ? '' : 'items-center justify-center sm:p-3'
+      className={`flex h-dvh w-screen flex-col overflow-hidden bg-[#121316] ${
+        nativeWindowMode ? '' : 'items-center justify-center sm:p-2 lg:p-3'
       }`}
     >
       <div
         className={`flex h-full w-full flex-col overflow-hidden bg-[#16171A] ${
           nativeWindowMode
             ? ''
-            : 'sm:max-w-[1440px] sm:rounded-xl sm:border sm:border-[#2E3138] sm:shadow-2xl'
+            : 'sm:max-w-[1680px] sm:rounded-xl sm:border sm:border-[#2E3138] sm:shadow-2xl'
         }`}
       >
         <TitleBar
@@ -2314,13 +2505,17 @@ export default function App() {
           <SidebarNavigation
             activeTab={activeTab}
             collapsed={sidebarCollapsed}
-            onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+            onToggleCollapse={() => {
+              manualSidebarOverrideRef.current = true;
+              setSidebarCollapsed((c) => !c);
+            }}
             onSelectTab={setActiveTab}
             onOpenRollbackHistory={() => setRollbackHistoryOpen(true)}
             activeStartupCount={startupSummary.active}
             runningServicesCount={runningServicesCount}
             wingetUpdatesCount={wingetUpdatesCount}
             reclaimableJunkLabel={formatBytes(junkSummary.totalBytes)}
+            registryIssuesCount={state.registryIssues.length}
             currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
             installedAppsCount={state.programs.length}
             appxCount={state.appxPackages.length}
@@ -2376,228 +2571,262 @@ export default function App() {
           </div>
         )}
 
-        <main className="flex-1 overflow-y-auto px-4 py-5 sm:px-6">
-          <div className="mx-auto max-w-6xl">
-            {activeTab === 'optimizer' && (
-              <SystemOptimizerTab
-                metrics={state.metrics}
-                baseline={state.baseline}
-                currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
-                modules={state.modules}
-                backups={state.backups}
-                healthHistory={state.healthHistory}
-                remediationEvents={state.remediationEvents}
-                settings={state.settings}
-                reclaimableJunkBytes={junkSummary.selectedBytes}
-                highImpactStartupCount={startupSummary.highImpactActive}
-                isOptimizing={isOptimizing}
-                progressPercent={optimizeProgress}
-                activeStepLabel={optimizeStepLabel}
-                lastSummary={lastOptSummary}
-                activePresetId={state.activePresetId}
-                onRunFullOptimize={handleRunFullOptimize}
-                onPreviewFullOptimizeDiff={handlePreviewFullOptimizeDiff}
-                onOpenPreviewChecklist={() => setPreviewChecklistOpen(true)}
-                onApplyPreset={handleApplyPreset}
-                onPreviewPresetDiff={handlePreviewPresetDiff}
-                onOpenRollbackHistory={() => setRollbackHistoryOpen(true)}
-                onRestoreBackup={handleRestoreBackup}
-                onExportAuditReport={handleExportAuditReport}
-                onNavigateTab={setActiveTab}
-              />
-            )}
+        <main className="flex-1 overflow-y-auto px-3 py-4 sm:px-6 sm:py-5">
+          <div className="mx-auto w-full max-w-[1520px]">
+            <Suspense
+              fallback={
+                <div className="flex min-h-[260px] items-center justify-center rounded-xl border border-[#2A2D34] bg-[#1C1E22] text-xs text-[#9BA1AE]">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin text-[var(--accent-text)]" aria-hidden="true" />
+                  <span>Loading module...</span>
+                </div>
+              }
+            >
+              {activeTab === 'optimizer' && (
+                <SystemOptimizerTab
+                  metrics={state.metrics}
+                  baseline={state.baseline}
+                  currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
+                  modules={state.modules}
+                  backups={state.backups}
+                  healthHistory={state.healthHistory}
+                  remediationEvents={state.remediationEvents}
+                  settings={state.settings}
+                  reclaimableJunkBytes={junkSummary.selectedBytes}
+                  highImpactStartupCount={startupSummary.highImpactActive}
+                  isOptimizing={isOptimizing}
+                  progressPercent={optimizeProgress}
+                  activeStepLabel={optimizeStepLabel}
+                  lastSummary={lastOptSummary}
+                  activePresetId={state.activePresetId}
+                  onRunFullOptimize={handleRunFullOptimize}
+                  onPreviewFullOptimizeDiff={handlePreviewFullOptimizeDiff}
+                  onOpenPreviewChecklist={() => setPreviewChecklistOpen(true)}
+                  onApplyPreset={handleApplyPreset}
+                  onPreviewPresetDiff={handlePreviewPresetDiff}
+                  onOpenRollbackHistory={() => setRollbackHistoryOpen(true)}
+                  onRestoreBackup={handleRestoreBackup}
+                  onExportAuditReport={handleExportAuditReport}
+                  onNavigateTab={setActiveTab}
+                />
+              )}
 
-            {activeTab === 'monitor' && (
-              <PerformanceMonitorTab
-                history={telemetryHistory}
-                processes={processes}
-                sampleIntervalMs={sampleIntervalMs}
-                isPaused={isTelemetryPaused}
-                activeStartupCount={startupSummary.active}
-                reclaimableJunkLabel={formatBytes(junkSummary.totalBytes)}
-                tempAlertThresholdC={state.settings.tempAlertThresholdC}
-                onChangeInterval={setSampleIntervalMs}
-                onTogglePause={() => setIsTelemetryPaused((p) => !p)}
-                onTrimMemory={handleTrimMemory}
-                onEndProcess={handleEndProcess}
-                onChangeProcessPriority={handleChangeProcessPriority}
-                onNavigateTab={setActiveTab}
-              />
-            )}
+              {activeTab === 'monitor' && (
+                <PerformanceMonitorTab
+                  history={telemetryHistory}
+                  processes={processes}
+                  sampleIntervalMs={sampleIntervalMs}
+                  isPaused={isTelemetryPaused}
+                  activeStartupCount={startupSummary.active}
+                  reclaimableJunkLabel={formatBytes(junkSummary.totalBytes)}
+                  tempAlertThresholdC={state.settings.tempAlertThresholdC}
+                  onChangeInterval={setSampleIntervalMs}
+                  onTogglePause={() => setIsTelemetryPaused((p) => !p)}
+                  onTrimMemory={handleTrimMemory}
+                  onEndProcess={handleEndProcess}
+                  onChangeProcessPriority={handleChangeProcessPriority}
+                  onNavigateTab={setActiveTab}
+                />
+              )}
 
-            {activeTab === 'startup' && (
-              <StartupManagerTab
-                items={state.startupItems}
-                ignoredStartupIds={state.settings.ignoredStartupIds}
-                onToggleItem={handleToggleStartupItem}
-                onToggleIgnoreStartup={handleToggleIgnoreStartup}
-                onAutoOptimizeStartup={handleAutoOptimizeStartup}
-              />
-            )}
+              {activeTab === 'startup' && (
+                <StartupManagerTab
+                  items={state.startupItems}
+                  ignoredStartupIds={state.settings.ignoredStartupIds}
+                  onToggleItem={handleToggleStartupItem}
+                  onToggleIgnoreStartup={handleToggleIgnoreStartup}
+                  onAutoOptimizeStartup={handleAutoOptimizeStartup}
+                />
+              )}
 
-            {activeTab === 'services' && (
-              <ServicesAndTasksTab
-                services={state.services}
-                scheduledTasks={state.scheduledTasks}
-                onToggleServiceStatus={handleToggleServiceStatus}
-                onChangeServiceStartup={handleChangeServiceStartup}
-                onPreviewTuneServices={handlePreviewTuneServicesDiff}
-                onTuneRecommendedServices={handleTuneRecommendedServices}
-                onToggleScheduledTask={handleToggleScheduledTask}
-                onRefreshServicesAndTasks={handleRefreshServicesAndTasks}
-              />
-            )}
+              {activeTab === 'services' && (
+                <ServicesAndTasksTab
+                  services={state.services}
+                  scheduledTasks={state.scheduledTasks}
+                  onToggleServiceStatus={handleToggleServiceStatus}
+                  onChangeServiceStartup={handleChangeServiceStartup}
+                  onPreviewTuneServices={handlePreviewTuneServicesDiff}
+                  onTuneRecommendedServices={handleTuneRecommendedServices}
+                  onToggleScheduledTask={handleToggleScheduledTask}
+                  onRefreshServicesAndTasks={handleRefreshServicesAndTasks}
+                />
+              )}
 
-            {activeTab === 'winget' && (
-              <WingetManagerTab
-                packages={state.wingetPackages}
-                onToggleSelectPackage={handleToggleWingetSelect}
-                onUpgradeSelected={handleUpgradeWingetSelected}
-                onInstallPackage={handleInstallWingetPackage}
-                onRefreshWinget={handleRefreshWinget}
-              />
-            )}
+              {activeTab === 'winget' && (
+                <WingetManagerTab
+                  packages={state.wingetPackages}
+                  onToggleSelectPackage={handleToggleWingetSelect}
+                  onUpgradeSelected={handleUpgradeWingetSelected}
+                  onInstallPackage={handleInstallWingetPackage}
+                  onRefreshWinget={handleRefreshWinget}
+                />
+              )}
 
-            {activeTab === 'junk' && (
-              <JunkCleanerTab
-                categories={state.junkCategories}
-                scannedFiles={state.scannedFiles}
-                programs={state.programs}
-                totalDiskGb={BASE_DISK_TOTAL_GB}
-                usedDiskGb={currentDiskUsedGb}
-                scanFolders={state.settings.duplicateScanFolders}
-                ignoredJunkCategoryIds={state.settings.ignoredJunkCategoryIds}
-                ignoredPathPatterns={state.settings.ignoredPathPatterns}
-                totalSpaceFreedBytes={state.metrics.totalSpaceFreedBytes}
-                quarantineToRecycleBin={state.settings.quarantineToRecycleBin}
-                onToggleCategory={handleToggleJunkCategory}
-                onToggleIgnoreJunkCategory={handleToggleIgnoreJunkCategory}
-                onSelectSafeDefaults={handleSelectSafeJunkDefaults}
-                onCleanSelected={handleCleanSelectedJunk}
-                onRescan={handleRescanJunk}
-                onToggleScanFolder={handleToggleScanFolder}
-                onScanLargeAndDuplicates={handleScanLargeAndDuplicates}
-                onQuarantineScannedFile={handleQuarantineScannedFile}
-                onQuarantineAllDuplicates={handleQuarantineAllDuplicates}
-                onNavigateTab={setActiveTab}
-              />
-            )}
+              {activeTab === 'junk' && (
+                <JunkCleanerTab
+                  categories={state.junkCategories}
+                  scannedFiles={state.scannedFiles}
+                  programs={state.programs}
+                  totalDiskGb={BASE_DISK_TOTAL_GB}
+                  usedDiskGb={currentDiskUsedGb}
+                  scanFolders={state.settings.duplicateScanFolders}
+                  ignoredJunkCategoryIds={state.settings.ignoredJunkCategoryIds}
+                  ignoredPathPatterns={state.settings.ignoredPathPatterns}
+                  totalSpaceFreedBytes={state.metrics.totalSpaceFreedBytes}
+                  quarantineToRecycleBin={state.settings.quarantineToRecycleBin}
+                  onToggleCategory={handleToggleJunkCategory}
+                  onToggleIgnoreJunkCategory={handleToggleIgnoreJunkCategory}
+                  onSelectSafeDefaults={handleSelectSafeJunkDefaults}
+                  onCleanSelected={handleCleanSelectedJunk}
+                  onRescan={handleRescanJunk}
+                  onToggleScanFolder={handleToggleScanFolder}
+                  onScanLargeAndDuplicates={handleScanLargeAndDuplicates}
+                  onQuarantineScannedFile={handleQuarantineScannedFile}
+                  onQuarantineAllDuplicates={handleQuarantineAllDuplicates}
+                  onNavigateTab={setActiveTab}
+                />
+              )}
 
-            {activeTab === 'storage' && (
-              <StorageAnalyzerTab
-                roots={state.storageRoots}
-                onQuarantineNode={handleQuarantineStorageNode}
-                onRescanStorage={handleRescanStorage}
-              />
-            )}
+              {activeTab === 'registry' && (
+                <RegistryCleanerTab
+                  issues={state.registryIssues}
+                  backupRegistryOnChange={state.settings.backupRegistryOnChange}
+                  onToggleIssue={handleToggleRegistryIssue}
+                  onSelectSafeDefaults={handleSelectSafeRegistryIssues}
+                  onSelectAll={handleSelectAllRegistryIssues}
+                  onScanRegistry={handleScanRegistryIssues}
+                  onCleanSelected={handleCleanRegistryIssues}
+                  onOpenDryRunPreview={openDryRunModal}
+                />
+              )}
 
-            {activeTab === 'scripts' && (
-              <ScriptRunnerTab
-                snippets={state.powerShellSnippets}
-                onRunSnippet={handleRunPowerShellSnippet}
-                onSaveCustomSnippet={handleSaveCustomSnippet}
-                onDeleteCustomSnippet={handleDeleteCustomSnippet}
-                onOpenDryRunPreview={openDryRunModal}
-              />
-            )}
+              {activeTab === 'storage' && (
+                <StorageAnalyzerTab
+                  roots={state.storageRoots}
+                  onQuarantineNode={handleQuarantineStorageNode}
+                  onRescanStorage={handleRescanStorage}
+                />
+              )}
 
-            {activeTab === 'network' && (
-              <NetworkToolkitTab
-                activeDnsProviderId={state.activeDnsProviderId ?? 'cloudflare'}
-                currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
-                netDownMbps={latestTelemetry?.netDownMbps}
-                netUpMbps={latestTelemetry?.netUpMbps}
-                adapterName={latestTelemetry?.netAdapterName}
-                onSelectDnsProvider={handleSelectDnsProvider}
-                onFlushDns={handleFlushDns}
-                onResetNetworkStack={handleResetNetworkStack}
-                onRunPingSweep={handleRunPingSweep}
-              />
-            )}
+              {activeTab === 'scripts' && (
+                <ScriptRunnerTab
+                  snippets={state.powerShellSnippets}
+                  onRunSnippet={handleRunPowerShellSnippet}
+                  onSaveCustomSnippet={handleSaveCustomSnippet}
+                  onDeleteCustomSnippet={handleDeleteCustomSnippet}
+                  onOpenDryRunPreview={openDryRunModal}
+                />
+              )}
 
-            {activeTab === 'repair' && (
-              <RepairAndSpecsTab
-                specs={hardwareSpecs}
-                isRefreshingSpecs={isRefreshingSpecs}
-                onRefreshSpecs={handleRefreshHardwareSpecs}
-                onRunRepairTask={handleRunRepairTask}
-              />
-            )}
+              {activeTab === 'network' && (
+                <NetworkToolkitTab
+                  activeDnsProviderId={state.activeDnsProviderId ?? 'cloudflare'}
+                  currentPingMs={latestTelemetry?.pingDnsMs ?? state.baseline.pingMs}
+                  netDownMbps={latestTelemetry?.netDownMbps}
+                  netUpMbps={latestTelemetry?.netUpMbps}
+                  adapterName={latestTelemetry?.netAdapterName}
+                  onSelectDnsProvider={handleSelectDnsProvider}
+                  onFlushDns={handleFlushDns}
+                  onResetNetworkStack={handleResetNetworkStack}
+                  onRunPingSweep={handleRunPingSweep}
+                />
+              )}
 
-            {activeTab === 'uninstaller' && (
-              <ProgramUninstallerTab
-                programs={state.programs}
-                deepLeftoverPurge={state.settings.deepLeftoverPurge}
-                uninstalledAppsCount={state.metrics.uninstalledAppsCount}
-                purgedLeftoversCount={state.metrics.purgedLeftoversCount}
-                onUninstallProgram={handleUninstallProgram}
-              />
-            )}
+              {activeTab === 'repair' && (
+                <RepairAndSpecsTab
+                  specs={hardwareSpecs}
+                  isRefreshingSpecs={isRefreshingSpecs}
+                  onRefreshSpecs={handleRefreshHardwareSpecs}
+                  onRunRepairTask={handleRunRepairTask}
+                />
+              )}
 
-            {activeTab === 'privacy' && (
-              <PrivacyTweaksTab
-                powerPlans={state.powerPlans}
-                privacyTweaks={state.privacyTweaks}
-                appxPackages={state.appxPackages}
-                onSwitchPowerPlan={handleSwitchPowerPlan}
-                onTogglePrivacyTweak={handleTogglePrivacyTweak}
-                onOptimizeRecommendedTweaks={handleOptimizeRecommendedTweaks}
-                onRemoveAppxPackage={handleRemoveAppxPackage}
-              />
-            )}
+              {activeTab === 'uninstaller' && (
+                <ProgramUninstallerTab
+                  programs={state.programs}
+                  deepLeftoverPurge={state.settings.deepLeftoverPurge}
+                  uninstalledAppsCount={state.metrics.uninstalledAppsCount}
+                  purgedLeftoversCount={state.metrics.purgedLeftoversCount}
+                  onUninstallProgram={handleUninstallProgram}
+                />
+              )}
+
+              {activeTab === 'privacy' && (
+                <PrivacyTweaksTab
+                  powerPlans={state.powerPlans}
+                  privacyTweaks={state.privacyTweaks}
+                  appxPackages={state.appxPackages}
+                  onSwitchPowerPlan={handleSwitchPowerPlan}
+                  onTogglePrivacyTweak={handleTogglePrivacyTweak}
+                  onOptimizeRecommendedTweaks={handleOptimizeRecommendedTweaks}
+                  onRemoveAppxPackage={handleRemoveAppxPackage}
+                />
+              )}
+            </Suspense>
           </div>
         </main>
           </div>
         </div>
       </div>
 
-      <SettingsModal
-        open={settingsOpen}
-        settings={state.settings}
-        showBuildKitButton={!isNativeElectron()}
-        onUpdateSettings={handleUpdateSettings}
-        onResetWorkspace={handleResetWorkspace}
-        onClose={() => setSettingsOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            settings={state.settings}
+            showBuildKitButton={!isNativeElectron()}
+            onUpdateSettings={handleUpdateSettings}
+            onResetWorkspace={handleResetWorkspace}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
 
-      {!isNativeElectron() && (
-        <InstallerDownloadModal
-          open={installerOpen}
-          onClose={() => setInstallerOpen(false)}
-        />
-      )}
+        {!isNativeElectron() && installerOpen && (
+          <InstallerDownloadModal
+            open={installerOpen}
+            onClose={() => setInstallerOpen(false)}
+          />
+        )}
 
-      <OptimizePreviewModal
-        open={previewChecklistOpen}
-        state={state}
-        settings={state.settings}
-        onApplySelected={handleApplyChecklistOptimize}
-        onPreviewDiff={handlePreviewChecklistDiff}
-        onClose={() => setPreviewChecklistOpen(false)}
-      />
+        {previewChecklistOpen && (
+          <OptimizePreviewModal
+            open={previewChecklistOpen}
+            state={state}
+            settings={state.settings}
+            onApplySelected={handleApplyChecklistOptimize}
+            onPreviewDiff={handlePreviewChecklistDiff}
+            onClose={() => setPreviewChecklistOpen(false)}
+          />
+        )}
 
-      <DryRunDiffModal
-        open={dryRunModal.open}
-        title={dryRunModal.title}
-        subtitle={dryRunModal.subtitle}
-        diffs={dryRunModal.diffs}
-        onConfirm={dryRunModal.onConfirm}
-        onClose={() => setDryRunModal((prev) => ({ ...prev, open: false }))}
-      />
+        {dryRunModal.open && (
+          <DryRunDiffModal
+            open={dryRunModal.open}
+            title={dryRunModal.title}
+            subtitle={dryRunModal.subtitle}
+            diffs={dryRunModal.diffs}
+            onConfirm={dryRunModal.onConfirm}
+            onClose={() => setDryRunModal((prev) => ({ ...prev, open: false }))}
+          />
+        )}
 
-      <RollbackHistoryModal
-        open={rollbackHistoryOpen}
-        backups={state.backups}
-        onRestoreBackup={handleRestoreBackup}
-        onExportAuditReport={handleExportAuditReport}
-        onClose={() => setRollbackHistoryOpen(false)}
-      />
+        {rollbackHistoryOpen && (
+          <RollbackHistoryModal
+            open={rollbackHistoryOpen}
+            backups={state.backups}
+            onRestoreBackup={handleRestoreBackup}
+            onExportAuditReport={handleExportAuditReport}
+            onClose={() => setRollbackHistoryOpen(false)}
+          />
+        )}
 
-      <CommandPaletteModal
-        open={commandPaletteOpen}
-        actions={commandPaletteActions}
-        onClose={() => setCommandPaletteOpen(false)}
-      />
+        {commandPaletteOpen && (
+          <CommandPaletteModal
+            open={commandPaletteOpen}
+            actions={commandPaletteActions}
+            onClose={() => setCommandPaletteOpen(false)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

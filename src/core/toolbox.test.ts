@@ -44,6 +44,16 @@ import { buildAuditReportData, formatAuditReportText } from './report';
 import { createInitialHardwareSpecs, formatUptime, REPAIR_TASKS } from './systemInfo';
 import { APP_VERSION } from './version';
 import {
+  applyRegistryCleanResult,
+  buildRegistryDryRunDiffs,
+  calculateRegistrySummary,
+  createInitialRegistryIssues,
+  filterRegistryIssues,
+  selectAllRegistryIssues,
+  selectSafeRegistryIssues,
+  toggleRegistryIssueSelection,
+} from './registry';
+import {
   computeNextTelemetrySample,
   createInitialProcesses,
   createInitialTelemetryHistory,
@@ -465,4 +475,38 @@ test('Theme mode, autoRemediation settings, and historical health snapshots pers
   assert.equal(snapped.healthHistory.length, beforeLen + 1);
   assert.equal(snapped.healthHistory[snapped.healthHistory.length - 1].label, 'Manual Check');
 });
+
+test('Registry Cleaner helpers select safely, filter, generate dry-run diffs, and never drop failed items', () => {
+  const issues = createInitialRegistryIssues();
+  assert.ok(issues.length >= 6);
+
+  const toggled = toggleRegistryIssueSelection(issues, issues[0].id);
+  assert.equal(toggled[0].selected, !issues[0].selected);
+
+  const safeOnly = selectSafeRegistryIssues(issues);
+  assert.ok(safeOnly.every((i) => !i.selected || (i.risk === 'Safe' && i.category !== 'MRU & History')));
+
+  const allSelected = selectAllRegistryIssues(issues, true);
+  assert.equal(calculateRegistrySummary(allSelected).selectedCount, allSelected.length);
+
+  const filteredDll = filterRegistryIssues(allSelected, 'codec', 'Shared DLLs');
+  assert.equal(filteredDll.length, 1);
+  assert.equal(filteredDll[0].hive, 'HKLM');
+
+  const diffs = buildRegistryDryRunDiffs(safeOnly);
+  assert.ok(diffs.length > 0 && diffs.every((d) => d.kind === 'registry' && d.reversible));
+
+  // Verify applyRegistryCleanResult removes only verified cleanedIds and preserves failures with errors
+  const cleanedTarget = allSelected[0].id;
+  const failedTarget = allSelected.find((i) => i.hive === 'HKLM')!.id;
+  const applied = applyRegistryCleanResult(allSelected, [cleanedTarget], [
+    { id: failedTarget, error: 'Access denied: Run RJSP Toolbox as Administrator to modify HKLM.' },
+  ]);
+  assert.equal(applied.some((i) => i.id === cleanedTarget), false);
+  const retainedFailed = applied.find((i) => i.id === failedTarget);
+  assert.ok(retainedFailed);
+  assert.ok(retainedFailed.lastError?.includes('Administrator'));
+  assert.equal(calculateRegistrySummary(applied).failedCount, 1);
+});
+
 

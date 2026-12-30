@@ -30,6 +30,7 @@ type HistoryFilter =
   | 'recycle-quarantine'
   | 'network-dns'
   | 'system-repair'
+  | 'registry-clean'
   | 'registry-backup'
   | 'restore-point';
 
@@ -44,6 +45,7 @@ const FILTER_OPTIONS: { id: HistoryFilter; label: string }[] = [
   { id: 'script-run', label: 'Scripts' },
   { id: 'auto-remediation', label: 'Auto-Rules' },
   { id: 'recycle-quarantine', label: 'Quarantine' },
+  { id: 'registry-clean', label: 'Reg Clean' },
   { id: 'network-dns', label: 'Network' },
   { id: 'system-repair', label: 'Repair' },
   { id: 'registry-backup', label: 'Registry' },
@@ -53,6 +55,7 @@ const FILTER_OPTIONS: { id: HistoryFilter; label: string }[] = [
 const KIND_LABELS: Record<BackupEntry['kind'], string> = {
   'startup-backup': 'Startup Backup',
   'registry-backup': 'Registry Backup',
+  'registry-clean': 'Registry Clean',
   'restore-point': 'Restore Point',
   'recycle-quarantine': 'Recycle Bin',
   'privacy-tweak-backup': 'Privacy Tweak',

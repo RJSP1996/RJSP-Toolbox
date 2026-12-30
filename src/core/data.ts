@@ -1,5 +1,6 @@
 import type { AppSettings, ToolboxState } from './types';
 import { createInitialTelemetryVolumes } from './telemetry';
+import { createInitialRegistryIssues } from './registry';
 import {
   createInitialHealthHistory,
   createInitialPowerShellSnippets,
@@ -528,6 +529,7 @@ export function createInitialToolboxState(): ToolboxState {
     ],
     startupItems,
     junkCategories,
+    registryIssues: createInitialRegistryIssues(),
     scannedFiles,
     programs,
     powerPlans,

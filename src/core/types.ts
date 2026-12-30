@@ -5,6 +5,7 @@ export type TabId =
   | 'services'
   | 'winget'
   | 'junk'
+  | 'registry'
   | 'storage'
   | 'scripts'
   | 'network'
@@ -144,6 +145,7 @@ export interface BackupEntry {
   kind:
     | 'startup-backup'
     | 'registry-backup'
+    | 'registry-clean'
     | 'restore-point'
     | 'recycle-quarantine'
     | 'privacy-tweak-backup'
@@ -419,12 +421,53 @@ export interface AutoRemediationEvent {
   metricAfter: string;
 }
 
+export type RegistryIssueCategory =
+  | 'App Cache'
+  | 'Startup Entries'
+  | 'Software Paths'
+  | 'Shared DLLs'
+  | 'File Associations'
+  | 'MRU & History';
+
+export type RegistryIssueRisk = 'Safe' | 'Moderate';
+
+export type RegistryIssueKind = 'value' | 'key';
+
+export interface RegistryIssue {
+  id: string;
+  hive: 'HKCU' | 'HKLM';
+  registryPath: string;
+  valueName?: string;
+  kind: RegistryIssueKind;
+  category: RegistryIssueCategory;
+  risk: RegistryIssueRisk;
+  title: string;
+  detail: string;
+  targetPath?: string;
+  selected: boolean;
+  lastError?: string;
+}
+
+export interface RegistryCleanFailure {
+  id: string;
+  error: string;
+}
+
+export interface RegistryCleanResult {
+  mode: 'native' | 'preview';
+  cleanedIds: string[];
+  failed: RegistryCleanFailure[];
+  backupPath?: string;
+  verifiedAt: string;
+}
+
 export interface ToolboxState {
   metrics: SystemMetrics;
   baseline: OptimizationBaseline;
   modules: OptimizationModule[];
   startupItems: StartupItem[];
   junkCategories: JunkCategory[];
+  registryIssues: RegistryIssue[];
   scannedFiles: ScannedFileItem[];
   programs: InstalledProgram[];
   powerPlans: PowerPlanOption[];

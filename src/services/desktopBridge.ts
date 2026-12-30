@@ -6,6 +6,8 @@ import type {
   JunkCategory,
   PowerPlanId,
   PowerPlanOption,
+  RegistryCleanResult,
+  RegistryIssue,
   RepairRunResult,
   RepairTaskId,
   ScannedFileItem,
@@ -92,6 +94,11 @@ export interface DesktopBridgeApi {
       useRecycleBin: boolean;
     }) => Promise<boolean>;
     rescanJunk?: () => Promise<JunkCategory[] | null>;
+    scanRegistryIssues?: () => Promise<RegistryIssue[] | null>;
+    cleanRegistryIssues?: (opts: {
+      issues: RegistryIssue[];
+      backupRegistry: boolean;
+    }) => Promise<RegistryCleanResult>;
     scanLargeAndDuplicates?: (folders: string[]) => Promise<ScannedFileItem[] | null>;
     quarantineFilePaths?: (opts: {
       paths: string[];
@@ -181,6 +188,8 @@ export function loadPersistedState(): ToolboxState {
         Array.isArray(parsed.junkCategories) && parsed.junkCategories.length > 0
           ? parsed.junkCategories
           : initial.junkCategories,
+      registryIssues:
+        Array.isArray(parsed.registryIssues) ? parsed.registryIssues : initial.registryIssues,
       scannedFiles:
         Array.isArray(parsed.scannedFiles) ? parsed.scannedFiles : initial.scannedFiles,
       programs:

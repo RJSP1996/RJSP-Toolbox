@@ -12,6 +12,9 @@ import type {
   JunkCategory,
   PowerPlanId,
   PowerPlanOption,
+  RegistryCleanFailure,
+  RegistryCleanResult,
+  RegistryIssue,
   RepairRunResult,
   RepairTaskId,
   ScannedFileItem,
@@ -322,6 +325,107 @@ Get-AppxPackage | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -
   }
 }
 
+async function scanFastStartupProgramsAndAppx(): Promise<{
+  startupItems: StartupItem[];
+  programs: InstalledProgram[];
+  appxPackages: AppxPackageItem[];
+}> {
+  if (process.platform !== 'win32') {
+    return { startupItems: [], programs: [], appxPackages: [] };
+  }
+
+  const ps = `
+$startup = @()
+$runPaths = @(
+  @{ Hive='HKCU'; Path='Software\\Microsoft\\Windows\\CurrentVersion\\Run'; Loc='HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' },
+  @{ Hive='HKLM'; Path='SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run'; Loc='HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run' }
+)
+foreach ($p in $runPaths) {
+  $full = "$($p.Hive):\\$($p.Path)"
+  if (Test-Path $full) {
+    $props = Get-ItemProperty $full -ErrorAction SilentlyContinue
+    $props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object {
+      $val = [string]$_.Value
+      $ess = ($_.Name -match 'SecurityHealth|Realtek|WindowsDefender')
+      $startup += [PSCustomObject]@{
+        id = "win-$($p.Hive)-$($_.Name -replace '[^a-zA-Z0-9]', '_')"
+        name = $_.Name
+        publisher = if ($val -match 'Microsoft') { 'Microsoft Corporation' } else { 'Installed Software' }
+        location = $p.Loc
+        command = $val
+        impact = if ($ess) { 'low' } elseif ($val.Length -gt 80) { 'high' } else { 'medium' }
+        bootDelayMs = if ($ess) { 420 } elseif ($val.Length -gt 80) { 2100 } else { 1150 }
+        enabled = $true
+        essential = $ess
+        registryHive = $p.Hive
+        registryPath = $p.Path
+        valueName = $_.Name
+      }
+    }
+  }
+}
+
+$roots = @(
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
+)
+$apps = @(Get-ItemProperty $roots -ErrorAction SilentlyContinue |
+  Where-Object { $_.DisplayName -and -not $_.SystemComponent -and $_.UninstallString } |
+  Select-Object -First 40 DisplayName, Publisher, DisplayVersion, EstimatedSize, InstallDate, UninstallString, PSChildName |
+  ForEach-Object {
+    $kb = if ($_.EstimatedSize) { [int64]$_.EstimatedSize } else { 65536 }
+    [PSCustomObject]@{
+      id = "reg-$($_.PSChildName -replace '[^a-zA-Z0-9]', '_')"
+      name = $_.DisplayName
+      publisher = if ($_.Publisher) { $_.Publisher } else { 'Publisher' }
+      version = if ($_.DisplayVersion) { $_.DisplayVersion } else { '1.0' }
+      sizeBytes = $kb * 1024
+      installDate = if ($_.InstallDate -match '^\\d{8}$') { "$($_.InstallDate.Substring(0,4))-$($_.InstallDate.Substring(4,2))-$($_.InstallDate.Substring(6,2))" } else { 'Installed' }
+      uninstallString = $_.UninstallString
+      leftovers = @()
+    }
+  })
+
+$appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.Name -match 'Clipchamp|Teams|BingNews|BingWeather|Solitaire|XboxGamingOverlay|Zune|People|FeedbackHub|GetHelp' } |
+  Select-Object -First 20 Name, Publisher, PackageFullName, Version |
+  ForEach-Object {
+    [PSCustomObject]@{
+      id = "appx-$($_.Name -replace '[^a-zA-Z0-9]', '_')"
+      name = ($_.Name -replace '^Microsoft\\.', '')
+      publisher = if ($_.Publisher) { ($_.Publisher -split ',')[0] -replace 'CN=', '' } else { 'Microsoft Corporation' }
+      packageFullName = $_.PackageFullName
+      version = [string]$_.Version
+      sizeBytes = 128000000
+      safeToRemove = ($_.Name -notmatch 'XboxGamingOverlay')
+    }
+  })
+
+[PSCustomObject]@{
+  startupItems = $startup
+  programs = $apps
+  appxPackages = $appx
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+
+  try {
+    const out = await runPowerShell(ps, 12000);
+    if (!out) return { startupItems: [], programs: [], appxPackages: [] };
+    const parsed = JSON.parse(out) as {
+      startupItems?: StartupItem[];
+      programs?: InstalledProgram[];
+      appxPackages?: AppxPackageItem[];
+    };
+    return {
+      startupItems: Array.isArray(parsed.startupItems) ? parsed.startupItems : [],
+      programs: Array.isArray(parsed.programs) ? parsed.programs : [],
+      appxPackages: Array.isArray(parsed.appxPackages) ? parsed.appxPackages : [],
+    };
+  } catch {
+    return { startupItems: [], programs: [], appxPackages: [] };
+  }
+}
+
 export async function getInitialNativeSnapshot(): Promise<NativeInitialSnapshot> {
   const memTotalGb = Number((os.totalmem() / 1024 ** 3).toFixed(1));
   const memUsedGb = Number(((os.totalmem() - os.freemem()) / 1024 ** 3).toFixed(1));
@@ -332,20 +436,18 @@ export async function getInitialNativeSnapshot(): Promise<NativeInitialSnapshot>
     };
   }
 
-  const [startupItems, junkCategories, programs, powerPlans, appxPackages] = await Promise.all([
-    scanLiveStartupItems(),
+  const [consolidated, junkCategories, powerPlans] = await Promise.all([
+    scanFastStartupProgramsAndAppx(),
     scanLiveJunkCategories(),
-    scanLiveInstalledPrograms(),
     scanLivePowerPlans(),
-    scanLiveAppxPackages(),
   ]);
 
   return {
-    startupItems,
+    startupItems: consolidated.startupItems,
     junkCategories,
-    programs,
+    programs: consolidated.programs,
     powerPlans,
-    appxPackages,
+    appxPackages: consolidated.appxPackages,
     metrics: { memoryTotalGb: memTotalGb, memoryUsedGb: memUsedGb },
   };
 }
@@ -1490,4 +1592,483 @@ export async function runCustomPowerShellWindows(script: string): Promise<Script
     };
   }
 }
+
+const ALLOWED_REGISTRY_PREFIXES = [
+  'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache',
+  'Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store',
+  'Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers',
+  'Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+  'Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce',
+  'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run',
+  'SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run',
+  'Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\',
+  'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\',
+  'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs',
+  'SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs',
+  'Software\\Classes\\Applications\\',
+  'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU',
+  'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths',
+];
+
+function isAllowedRegistryTarget(issue: RegistryIssue): boolean {
+  if (issue.hive !== 'HKCU' && issue.hive !== 'HKLM') return false;
+  if (!issue.registryPath || issue.registryPath.includes('..') || issue.registryPath.length > 320) {
+    return false;
+  }
+  if (issue.kind !== 'value' && issue.kind !== 'key') return false;
+  if (issue.kind === 'value' && (!issue.valueName || issue.valueName.length === 0)) return false;
+
+  const normalized = issue.registryPath.replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+  const matchedPrefix = ALLOWED_REGISTRY_PREFIXES.some(
+    (prefix) =>
+      normalized === prefix ||
+      (prefix.endsWith('\\') && normalized.startsWith(prefix) && normalized.length > prefix.length)
+  );
+  if (!matchedPrefix) return false;
+
+  // For key deletion, only allow specific leaf subkeys under App Paths or Applications
+  if (issue.kind === 'key') {
+    const isLeafAppPath =
+      (normalized.startsWith('Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\') ||
+        normalized.startsWith('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\') ||
+        normalized.startsWith('Software\\Classes\\Applications\\')) &&
+      !normalized.endsWith('\\');
+    return isLeafAppPath;
+  }
+
+  return true;
+}
+
+function getBackupDir(): string {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const dir = path.join(localAppData, 'RJSP Toolbox', 'Backups');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+export async function scanRegistryIssuesWindows(): Promise<RegistryIssue[] | null> {
+  if (process.platform !== 'win32') return null;
+
+  const ps = `
+$issues = [System.Collections.Generic.List[object]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new()
+
+function Test-MissingTargetPath([string]$rawPath) {
+  if ([string]::IsNullOrWhiteSpace($rawPath)) { return $null }
+  $expanded = [Environment]::ExpandEnvironmentVariables($rawPath.Trim())
+  $candidate = $null
+  if ($expanded.StartsWith('"')) {
+    $endQuote = $expanded.IndexOf('"', 1)
+    if ($endQuote -gt 1) {
+      $candidate = $expanded.Substring(1, $endQuote - 1)
+    }
+  } else {
+    $m = [regex]::Match($expanded, '^([A-Za-z]:\\\\[^\\r\\n]*?\\.(?:exe|dll|cpl|msc|bat|cmd|msi|ocx))(?:\\s|$)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    if ($m.Success) {
+      $candidate = $m.Groups[1].Value
+    } elseif ($expanded -match '^[A-Za-z]:\\\\') {
+      $candidate = ($expanded -split '\\s+-|\\s+/')[0].Trim()
+    }
+  }
+  if (-not $candidate -or $candidate -notmatch '^[A-Za-z]:\\\\') { return $null }
+  if ($candidate.IndexOfAny([System.IO.Path]::GetInvalidPathChars()) -ge 0) { return $null }
+  try {
+    $root = [System.IO.Path]::GetPathRoot($candidate)
+    if (-not $root -or -not (Test-Path -LiteralPath $root)) { return $null }
+    if (-not (Test-Path -LiteralPath $candidate)) { return $candidate }
+  } catch {}
+  return $null
+}
+
+function Add-RegIssue($hive, $regPath, $valName, $kind, $cat, $risk, $title, $detail, $targetPath, $selected) {
+  if ($issues.Count -ge 150) { return }
+  $keySig = "$hive|$regPath|$valName|$kind"
+  if (-not $seen.Add($keySig)) { return }
+  $bytes = [System.Text.Encoding]::UTF8.GetBytes($keySig)
+  $sha = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '').Substring(0, 14).ToLower()
+  $issues.Add([PSCustomObject]@{
+    id = "reg-$sha"
+    hive = $hive
+    registryPath = $regPath
+    valueName = $valName
+    kind = $kind
+    category = $cat
+    risk = $risk
+    title = $title
+    detail = $detail
+    targetPath = $targetPath
+    selected = [bool]$selected
+  })
+}
+
+# 1. MuiCache stale executable labels (HKCU)
+$muiPath = 'Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\MuiCache'
+try {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($muiPath, $false)
+  if ($rk) {
+    foreach ($vn in $rk.GetValueNames()) {
+      if ($vn -match '^([A-Za-z]:\\\\[^\\r\\n]+?)\\.(FriendlyAppName|ApplicationCompany)$') {
+        $exePath = $Matches[1]
+        $missing = Test-MissingTargetPath $exePath
+        if ($missing) {
+          Add-RegIssue 'HKCU' $muiPath $vn 'value' 'App Cache' 'Safe' 'Stale Windows MuiCache Entry' 'Cached shell display name for an application executable no longer on disk.' $missing $true
+        }
+      }
+    }
+    $rk.Close()
+  }
+} catch {}
+
+# 2. AppCompatFlags Store & Layers (HKCU)
+$compatPaths = @(
+  'Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Compatibility Assistant\\Store',
+  'Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers'
+)
+foreach ($cp in $compatPaths) {
+  try {
+    $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($cp, $false)
+    if ($rk) {
+      foreach ($vn in $rk.GetValueNames()) {
+        if ($vn -match '^[A-Za-z]:\\\\') {
+          $missing = Test-MissingTargetPath $vn
+          if ($missing) {
+            Add-RegIssue 'HKCU' $cp $vn 'value' 'App Cache' 'Safe' 'Orphaned Compatibility Cache Entry' 'Program compatibility store references an installer or executable that no longer exists.' $missing $true
+          }
+        }
+      }
+      $rk.Close()
+    }
+  } catch {}
+}
+
+# 3. Broken Startup Run & RunOnce entries (HKCU + HKLM)
+$runTargets = @(
+  @{ Hive='HKCU'; Root=[Microsoft.Win32.Registry]::CurrentUser; Path='Software\\Microsoft\\Windows\\CurrentVersion\\Run'; Risk='Safe' },
+  @{ Hive='HKCU'; Root=[Microsoft.Win32.Registry]::CurrentUser; Path='Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce'; Risk='Safe' },
+  @{ Hive='HKLM'; Root=[Microsoft.Win32.Registry]::LocalMachine; Path='SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run'; Risk='Moderate' },
+  @{ Hive='HKLM'; Root=[Microsoft.Win32.Registry]::LocalMachine; Path='SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run'; Risk='Moderate' }
+)
+foreach ($rt in $runTargets) {
+  try {
+    $rk = $rt.Root.OpenSubKey($rt.Path, $false)
+    if ($rk) {
+      foreach ($vn in $rk.GetValueNames()) {
+        if ([string]::IsNullOrWhiteSpace($vn)) { continue }
+        $cmdVal = [string]$rk.GetValue($vn, '')
+        $missing = Test-MissingTargetPath $cmdVal
+        if ($missing) {
+          Add-RegIssue $rt.Hive $rt.Path $vn 'value' 'Startup Entries' $rt.Risk "Broken Startup Entry: $vn" 'Startup Run command points to a missing file and triggers a silent launch failure at logon.' $missing $true
+        }
+      }
+      $rk.Close()
+    }
+  } catch {}
+}
+
+# 4. Orphaned App Paths (HKCU + HKLM)
+$appPathRoots = @(
+  @{ Hive='HKCU'; Root=[Microsoft.Win32.Registry]::CurrentUser; Base='Software\\Microsoft\\Windows\\CurrentVersion\\App Paths'; Risk='Safe' },
+  @{ Hive='HKLM'; Root=[Microsoft.Win32.Registry]::LocalMachine; Base='SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths'; Risk='Moderate' }
+)
+foreach ($ap in $appPathRoots) {
+  try {
+    $rk = $ap.Root.OpenSubKey($ap.Base, $false)
+    if ($rk) {
+      foreach ($sub in $rk.GetSubKeyNames()) {
+        $subPath = "$($ap.Base)\\$sub"
+        $sk = $ap.Root.OpenSubKey($subPath, $false)
+        if ($sk) {
+          $defVal = [string]$sk.GetValue('', '')
+          $sk.Close()
+          $missing = Test-MissingTargetPath $defVal
+          if ($missing) {
+            Add-RegIssue $ap.Hive $subPath $null 'key' 'Software Paths' $ap.Risk "Orphaned App Path: $sub" 'App Paths registration points to an uninstalled executable binary.' $missing $true
+          }
+        }
+      }
+      $rk.Close()
+    }
+  } catch {}
+}
+
+# 5. Missing Shared DLLs (HKLM)
+$sharedDllPaths = @(
+  'SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs',
+  'SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs'
+)
+foreach ($sp in $sharedDllPaths) {
+  try {
+    $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($sp, $false)
+    if ($rk) {
+      foreach ($vn in $rk.GetValueNames()) {
+        if ($vn -match '^[A-Za-z]:\\\\') {
+          $missing = Test-MissingTargetPath $vn
+          if ($missing) {
+            Add-RegIssue 'HKLM' $sp $vn 'value' 'Shared DLLs' 'Moderate' 'Missing Shared DLL Reference' 'SharedDLL counter references a removed library path (requires Administrator for HKLM).' $missing $true
+          }
+        }
+      }
+      $rk.Close()
+    }
+  } catch {}
+}
+
+# 6. Orphaned Open-With Application Keys (HKCU)
+$appsBase = 'Software\\Classes\\Applications'
+try {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($appsBase, $false)
+  if ($rk) {
+    foreach ($sub in $rk.GetSubKeyNames()) {
+      $cmdSubPath = "$appsBase\\$sub\\shell\\open\\command"
+      $sk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($cmdSubPath, $false)
+      if ($sk) {
+        $defVal = [string]$sk.GetValue('', '')
+        $sk.Close()
+        $missing = Test-MissingTargetPath $defVal
+        if ($missing) {
+          Add-RegIssue 'HKCU' "$appsBase\\$sub" $null 'key' 'File Associations' 'Safe' "Orphaned Open-With Key: $sub" 'Explorer Open-With association points to an uninstalled application executable.' $missing $true
+        }
+      }
+    }
+    $rk.Close()
+  }
+} catch {}
+
+# 7. Explorer RunMRU & TypedPaths (HKCU, unchecked by default)
+$mruPath = 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU'
+try {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($mruPath, $false)
+  if ($rk) {
+    foreach ($vn in $rk.GetValueNames()) {
+      if ($vn -ne 'MRUList' -and -not [string]::IsNullOrWhiteSpace($vn)) {
+        $val = [string]$rk.GetValue($vn, '')
+        Add-RegIssue 'HKCU' $mruPath $vn 'value' 'MRU & History' 'Safe' "Win+R RunMRU History [$vn]" "Cached Run command history entry: $val" $null $false
+      }
+    }
+    $rk.Close()
+  }
+} catch {}
+
+$typedPath = 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths'
+try {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($typedPath, $false)
+  if ($rk) {
+    foreach ($vn in $rk.GetValueNames()) {
+      if (-not [string]::IsNullOrWhiteSpace($vn)) {
+        $val = [string]$rk.GetValue($vn, '')
+        Add-RegIssue 'HKCU' $typedPath $vn 'value' 'MRU & History' 'Safe' "Explorer Address Bar History [$vn]" "Cached Explorer address bar entry: $val" $null $false
+      }
+    }
+    $rk.Close()
+  }
+} catch {}
+
+@($issues) | ConvertTo-Json -Depth 4 -Compress
+`;
+
+  try {
+    const out = await runPowerShell(ps, 20000);
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    return Array.isArray(parsed) ? (parsed as RegistryIssue[]) : [parsed as RegistryIssue];
+  } catch {
+    return null;
+  }
+}
+
+async function createRegBackupFile(issues: RegistryIssue[]): Promise<string | undefined> {
+  if (process.platform !== 'win32' || issues.length === 0) return undefined;
+  const backupDir = getBackupDir();
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const finalPath = path.join(backupDir, `registry-clean-${stamp}.reg`);
+
+  const uniqueKeys = Array.from(
+    new Set(issues.map((i) => `${i.hive}\\${i.registryPath.replace(/^\\+|\\+$/g, '')}`))
+  );
+
+  const chunks: string[] = ['Windows Registry Editor Version 5.00\r\n'];
+  let exportedCount = 0;
+
+  for (let idx = 0; idx < uniqueKeys.length; idx++) {
+    const keySpec = uniqueKeys[idx];
+    const tmpPart = path.join(os.tmpdir(), `rjsp-reg-part-${Date.now()}-${idx}.reg`);
+    try {
+      await execFileAsync('reg.exe', ['export', keySpec, tmpPart, '/y'], {
+        timeout: 10000,
+        windowsHide: true,
+      });
+      if (fs.existsSync(tmpPart)) {
+        const content = fs.readFileSync(tmpPart, 'utf16le');
+        const body = content.replace(/^\uFEFF?Windows Registry Editor Version 5\.00\r?\n?/i, '');
+        if (body.trim().length > 0) {
+          chunks.push(body);
+          exportedCount += 1;
+        }
+      }
+    } catch {
+      // Key may not exist or lack export access; continue exporting remaining keys
+    } finally {
+      try {
+        if (fs.existsSync(tmpPart)) fs.unlinkSync(tmpPart);
+      } catch {
+        // Ignore temp cleanup errors
+      }
+    }
+  }
+
+  if (exportedCount === 0) return undefined;
+  fs.writeFileSync(finalPath, '\uFEFF' + chunks.join('\r\n'), 'utf16le');
+  return finalPath;
+}
+
+export async function cleanRegistryIssuesWindows(opts: {
+  issues: RegistryIssue[];
+  backupRegistry: boolean;
+}): Promise<RegistryCleanResult> {
+  const verifiedAt = new Date().toISOString();
+  const issues = Array.isArray(opts.issues) ? opts.issues : [];
+
+  if (process.platform !== 'win32') {
+    return {
+      mode: 'native',
+      cleanedIds: [],
+      failed: issues.map((i) => ({
+        id: i.id,
+        error: 'Native Windows Registry cleaning requires Windows OS.',
+      })),
+      verifiedAt,
+    };
+  }
+
+  const validIssues: RegistryIssue[] = [];
+  const failed: RegistryCleanFailure[] = [];
+
+  for (const issue of issues) {
+    if (isAllowedRegistryTarget(issue)) {
+      validIssues.push(issue);
+    } else {
+      failed.push({
+        id: issue.id,
+        error: 'Rejected: registry path is outside the allowlisted safe cleaner locations.',
+      });
+    }
+  }
+
+  if (validIssues.length === 0) {
+    return { mode: 'native', cleanedIds: [], failed, verifiedAt };
+  }
+
+  let backupPath: string | undefined;
+  if (opts.backupRegistry) {
+    backupPath = await createRegBackupFile(validIssues);
+  }
+
+  const payloadB64 = Buffer.from(JSON.stringify(validIssues), 'utf-8').toString('base64');
+  const ps = `
+$rawJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${payloadB64}'))
+$targets = $rawJson | ConvertFrom-Json
+$cleanedIds = [System.Collections.Generic.List[string]]::new()
+$failedList = [System.Collections.Generic.List[object]]::new()
+
+foreach ($item in $targets) {
+  try {
+    $root = if ($item.hive -eq 'HKLM') { [Microsoft.Win32.Registry]::LocalMachine } else { [Microsoft.Win32.Registry]::CurrentUser }
+    if ($item.kind -eq 'value') {
+      $rk = $root.OpenSubKey($item.registryPath, $true)
+      if (-not $rk) {
+        $check = $root.OpenSubKey($item.registryPath, $false)
+        if (-not $check) {
+          $cleanedIds.Add([string]$item.id)
+        } else {
+          $check.Close()
+          $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Access denied opening registry key for writing (try Run as Administrator).' })
+        }
+        continue
+      }
+      $existing = $rk.GetValue($item.valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      if ($null -ne $existing) {
+        $rk.DeleteValue($item.valueName, $true)
+      }
+      $rk.Close()
+
+      # Re-verify deletion against live registry
+      $verifyKey = $root.OpenSubKey($item.registryPath, $false)
+      $stillThere = $false
+      if ($verifyKey) {
+        $names = $verifyKey.GetValueNames()
+        $stillThere = $names -contains $item.valueName
+        $verifyKey.Close()
+      }
+      if ($stillThere) {
+        $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Verification failed: value still present in Windows Registry.' })
+      } else {
+        $cleanedIds.Add([string]$item.id)
+      }
+    } elseif ($item.kind -eq 'key') {
+      $psPath = "$($item.hive):\\$($item.registryPath)"
+      if (Test-Path -LiteralPath $psPath) {
+        Remove-Item -LiteralPath $psPath -Recurse -ErrorAction Stop
+      }
+      # Re-verify key no longer exists
+      if (Test-Path -LiteralPath $psPath) {
+        $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Verification failed: key still exists after deletion.' })
+      } else {
+        $cleanedIds.Add([string]$item.id)
+      }
+    }
+  } catch {
+    $msg = $_.Exception.Message
+    if ($msg -match 'Requested registry access is not allowed|UnauthorizedAccess') {
+      $msg = 'Administrator privileges required to modify this HKLM registry entry.'
+    }
+    $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = $msg })
+  }
+}
+
+[PSCustomObject]@{
+  cleanedIds = @($cleanedIds)
+  failed = @($failedList)
+} | ConvertTo-Json -Depth 4 -Compress
+`;
+
+  try {
+    const out = await runPowerShell(ps, 25000);
+    if (!out) {
+      return {
+        mode: 'native',
+        cleanedIds: [],
+        failed: [
+          ...failed,
+          ...validIssues.map((i) => ({
+            id: i.id,
+            error: 'Registry cleaner returned no output from PowerShell.',
+          })),
+        ],
+        backupPath,
+        verifiedAt,
+      };
+    }
+    const parsed = JSON.parse(out) as {
+      cleanedIds?: string[];
+      failed?: RegistryCleanFailure[];
+    };
+    return {
+      mode: 'native',
+      cleanedIds: Array.isArray(parsed.cleanedIds) ? parsed.cleanedIds : [],
+      failed: [...failed, ...(Array.isArray(parsed.failed) ? parsed.failed : [])],
+      backupPath,
+      verifiedAt,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'PowerShell registry clean failed.';
+    return {
+      mode: 'native',
+      cleanedIds: [],
+      failed: [...failed, ...validIssues.map((i) => ({ id: i.id, error: msg }))],
+      backupPath,
+      verifiedAt,
+    };
+  }
+}
+
 

@@ -3,6 +3,7 @@ import {
   Activity,
   CornerDownLeft,
   Cpu,
+  DatabaseZap,
   Download,
   FolderTree,
   Gamepad2,
@@ -36,6 +37,7 @@ export interface CommandPaletteAction {
     | 'services'
     | 'winget'
     | 'junk'
+    | 'registry'
     | 'storage'
     | 'scripts'
     | 'network'
@@ -72,6 +74,8 @@ function renderActionIcon(icon: CommandPaletteAction['icon']) {
       return <PackageCheck className={cls} aria-hidden="true" />;
     case 'junk':
       return <Trash2 className={cls} aria-hidden="true" />;
+    case 'registry':
+      return <DatabaseZap className={cls} aria-hidden="true" />;
     case 'storage':
       return <FolderTree className={cls} aria-hidden="true" />;
     case 'scripts':

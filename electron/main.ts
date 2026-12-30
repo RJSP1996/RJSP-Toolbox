@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   PowerPlanId,
+  RegistryIssue,
   RepairTaskId,
   ServiceStartupType,
   ServiceStatus,
@@ -20,6 +21,7 @@ import type {
 import type { ProcessPriorityClass } from '../src/core/telemetry';
 import {
   applyPrivacyTweakWindows,
+  cleanRegistryIssuesWindows,
   collectLiveTelemetry,
   flushDnsCacheWindows,
   getHardwareSpecsWindows,
@@ -37,6 +39,7 @@ import {
   runRepairTaskWindows,
   scanLargeAndDuplicateFilesNative,
   scanLiveJunkCategories,
+  scanRegistryIssuesWindows,
   scanStorageTreemapWindows,
   setProcessPriorityWindows,
   setScheduledTaskStateWindows,
@@ -82,12 +85,43 @@ function getBoundsFile(): string {
   return path.join(app.getPath('userData'), 'window-bounds.json');
 }
 
+function computeSafeMinSize(area: Electron.Rectangle): { minWidth: number; minHeight: number } {
+  const minWidth = Math.min(860, Math.max(560, Math.floor(area.width * 0.7)));
+  const minHeight = Math.min(600, Math.max(460, Math.floor(area.height * 0.74)));
+  return { minWidth, minHeight };
+}
+
+function clampBoundsToArea(
+  bounds: { x?: number; y?: number; width: number; height: number },
+  area: Electron.Rectangle
+): { x: number; y: number; width: number; height: number } {
+  const { minWidth, minHeight } = computeSafeMinSize(area);
+  const width = Math.min(area.width, Math.max(minWidth, bounds.width));
+  const height = Math.min(area.height, Math.max(minHeight, bounds.height));
+  const defaultX = area.x + Math.round((area.width - width) / 2);
+  const defaultY = area.y + Math.round((area.height - height) / 2);
+  const x =
+    typeof bounds.x === 'number'
+      ? Math.max(area.x, Math.min(bounds.x, area.x + area.width - width))
+      : defaultX;
+  const y =
+    typeof bounds.y === 'number'
+      ? Math.max(area.y, Math.min(bounds.y, area.y + area.height - height))
+      : defaultY;
+  return { x, y, width, height };
+}
+
 function loadSafeWindowBounds(): WindowBounds {
   const primaryDisplay = screen.getPrimaryDisplay();
   const work = primaryDisplay.workArea;
+  const fallbackWidth = Math.min(1480, Math.round(work.width * 0.86));
+  const fallbackHeight = Math.min(940, Math.round(work.height * 0.88));
+  const clampedFallback = clampBoundsToArea(
+    { width: fallbackWidth, height: fallbackHeight },
+    work
+  );
   const fallback: WindowBounds = {
-    width: Math.min(1280, Math.max(960, Math.round(work.width * 0.82))),
-    height: Math.min(840, Math.max(660, Math.round(work.height * 0.84))),
+    ...clampedFallback,
     maximized: false,
   };
 
@@ -99,26 +133,40 @@ function loadSafeWindowBounds(): WindowBounds {
       return fallback;
     }
 
-    const width = Math.max(920, Math.min(saved.width, work.width));
-    const height = Math.max(640, Math.min(saved.height, work.height));
+    const targetDisplay =
+      typeof saved.x === 'number' && typeof saved.y === 'number'
+        ? screen.getDisplayMatching({
+            x: saved.x,
+            y: saved.y,
+            width: Math.max(400, saved.width),
+            height: Math.max(300, saved.height),
+          })
+        : primaryDisplay;
 
-    if (typeof saved.x === 'number' && typeof saved.y === 'number') {
-      const targetDisplay = screen.getDisplayMatching({
-        x: saved.x,
-        y: saved.y,
-        width,
-        height,
-      });
-      const area = targetDisplay.workArea;
-      const inBoundsX = saved.x >= area.x - 40 && saved.x + 180 <= area.x + area.width;
-      const inBoundsY = saved.y >= area.y - 20 && saved.y + 120 <= area.y + area.height;
-      if (inBoundsX && inBoundsY) {
-        return { x: saved.x, y: saved.y, width, height, maximized: saved.maximized };
-      }
-    }
-    return { width, height, maximized: saved.maximized };
+    const clamped = clampBoundsToArea(saved, targetDisplay.workArea);
+    return { ...clamped, maximized: Boolean(saved.maximized) };
   } catch {
     return fallback;
+  }
+}
+
+function adaptWindowToCurrentDisplay(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  const bounds = win.isMaximized() ? win.getNormalBounds() : win.getBounds();
+  const display = screen.getDisplayMatching(bounds);
+  const area = display.workArea;
+  const { minWidth, minHeight } = computeSafeMinSize(area);
+  win.setMinimumSize(minWidth, minHeight);
+
+  if (win.isMaximized() || win.isMinimized()) return;
+  const clamped = clampBoundsToArea(bounds, area);
+  if (
+    clamped.x !== bounds.x ||
+    clamped.y !== bounds.y ||
+    clamped.width !== bounds.width ||
+    clamped.height !== bounds.height
+  ) {
+    win.setBounds(clamped);
   }
 }
 
@@ -190,6 +238,13 @@ function setupTray(): void {
 function createWindow(): void {
   const startMinimized = process.argv.includes('--minimized-tray');
   const bounds = loadSafeWindowBounds();
+  const activeDisplay = screen.getDisplayMatching({
+    x: bounds.x ?? 0,
+    y: bounds.y ?? 0,
+    width: bounds.width,
+    height: bounds.height,
+  });
+  const { minWidth, minHeight } = computeSafeMinSize(activeDisplay.workArea);
   const iconPath = resolveIconPath(process.platform === 'win32' ? 'ico' : 'png');
 
   mainWindow = new BrowserWindow({
@@ -197,8 +252,8 @@ function createWindow(): void {
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    minWidth: 920,
-    minHeight: 640,
+    minWidth,
+    minHeight,
     frame: false,
     show: false,
     backgroundColor: '#16171A',
@@ -220,6 +275,9 @@ function createWindow(): void {
   void mainWindow.loadFile(indexHtml);
 
   mainWindow.once('ready-to-show', () => {
+    if (mainWindow) {
+      adaptWindowToCurrentDisplay(mainWindow);
+    }
     if (!startMinimized) {
       mainWindow?.show();
     }
@@ -229,6 +287,7 @@ function createWindow(): void {
     mainWindow?.webContents.send('window:maximize-changed', true);
   });
   mainWindow.on('unmaximize', () => {
+    if (mainWindow) adaptWindowToCurrentDisplay(mainWindow);
     mainWindow?.webContents.send('window:maximize-changed', false);
   });
   mainWindow.on('resize', () => {
@@ -236,6 +295,9 @@ function createWindow(): void {
   });
   mainWindow.on('move', () => {
     if (mainWindow && !mainWindow.isMinimized()) saveWindowBounds(mainWindow, false);
+  });
+  mainWindow.on('moved', () => {
+    if (mainWindow) adaptWindowToCurrentDisplay(mainWindow);
   });
   mainWindow.on('close', (e) => {
     if (mainWindow) saveWindowBounds(mainWindow, true);
@@ -263,6 +325,14 @@ if (!gotSingleLock) {
   void app.whenReady().then(() => {
     setupTray();
     createWindow();
+
+    // Auto-adapt window dimensions and min-size if monitor resolution, DPI scaling, or display layout changes
+    const handleDisplayChange = () => {
+      if (mainWindow) adaptWindowToCurrentDisplay(mainWindow);
+    };
+    screen.on('display-metrics-changed', handleDisplayChange);
+    screen.on('display-added', handleDisplayChange);
+    screen.on('display-removed', handleDisplayChange);
 
     // Window control IPC
     ipcMain.handle('window:minimize', () => {
@@ -336,6 +406,12 @@ if (!gotSingleLock) {
         quarantinePathsWindows(opts.paths, opts.useRecycleBin)
     );
     ipcMain.handle('sys:rescan-junk', async () => scanLiveJunkCategories());
+    ipcMain.handle('sys:scan-registry', async () => scanRegistryIssuesWindows());
+    ipcMain.handle(
+      'sys:clean-registry',
+      async (_ev, opts: { issues: RegistryIssue[]; backupRegistry: boolean }) =>
+        cleanRegistryIssuesWindows(opts)
+    );
     ipcMain.handle('sys:scan-large-duplicates', async (_ev, folders: string[]) =>
       scanLargeAndDuplicateFilesNative(folders)
     );
