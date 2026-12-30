@@ -1619,19 +1619,23 @@ function isAllowedRegistryTarget(issue: RegistryIssue): boolean {
   if (issue.kind === 'value' && (!issue.valueName || issue.valueName.length === 0)) return false;
 
   const normalized = issue.registryPath.replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
-  const matchedPrefix = ALLOWED_REGISTRY_PREFIXES.some(
-    (prefix) =>
-      normalized === prefix ||
-      (prefix.endsWith('\\') && normalized.startsWith(prefix) && normalized.length > prefix.length)
-  );
+  const normalizedLower = normalized.toLowerCase();
+  const matchedPrefix = ALLOWED_REGISTRY_PREFIXES.some((prefix) => {
+    const prefixLower = prefix.toLowerCase();
+    return (
+      normalizedLower === prefixLower ||
+      (prefixLower.endsWith('\\') &&
+        normalizedLower.startsWith(prefixLower) &&
+        normalizedLower.length > prefixLower.length)
+    );
+  });
   if (!matchedPrefix) return false;
 
   // For key deletion, only allow specific leaf subkeys under App Paths or Applications
   if (issue.kind === 'key') {
     const isLeafAppPath =
-      (normalized.startsWith('Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\') ||
-        normalized.startsWith('SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\') ||
-        normalized.startsWith('Software\\Classes\\Applications\\')) &&
+      (normalizedLower.startsWith('software\\microsoft\\windows\\currentversion\\app paths\\') ||
+        normalizedLower.startsWith('software\\classes\\applications\\')) &&
       !normalized.endsWith('\\');
     return isLeafAppPath;
   }
@@ -1963,10 +1967,26 @@ export async function cleanRegistryIssuesWindows(opts: {
     backupPath = await createRegBackupFile(validIssues);
   }
 
-  const payloadB64 = Buffer.from(JSON.stringify(validIssues), 'utf-8').toString('base64');
+  const slimTargets = validIssues.map((i) => ({
+    id: i.id,
+    hive: i.hive,
+    registryPath: i.registryPath.replace(/\//g, '\\').replace(/^\\+|\\+$/g, ''),
+    valueName: i.valueName ?? '',
+    kind: i.kind,
+  }));
+
+  const tmpJsonPath = path.join(
+    os.tmpdir(),
+    `rjsp-reg-clean-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`
+  );
+  fs.writeFileSync(tmpJsonPath, JSON.stringify(slimTargets), 'utf-8');
+  const escapedJsonPath = tmpJsonPath.replace(/'/g, "''");
+
+  // Read targets from temp UTF-8 JSON file so 150+ entries never exceed Windows' 32,767-char CLI limit
   const ps = `
-$rawJson = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${payloadB64}'))
-$targets = $rawJson | ConvertFrom-Json
+$isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+$rawJson = [System.IO.File]::ReadAllText('${escapedJsonPath}', [System.Text.Encoding]::UTF8)
+$targets = @($rawJson | ConvertFrom-Json)
 $cleanedIds = [System.Collections.Generic.List[string]]::new()
 $failedList = [System.Collections.Generic.List[object]]::new()
 
@@ -1981,13 +2001,19 @@ foreach ($item in $targets) {
           $cleanedIds.Add([string]$item.id)
         } else {
           $check.Close()
-          $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Access denied opening registry key for writing (try Run as Administrator).' })
+          $errText = if ($isElevated) {
+            "Protected registry key (ACL denied write even as Administrator): $($item.hive)\\$($item.registryPath)"
+          } else {
+            "Access denied opening $($item.hive)\\$($item.registryPath) for writing (try Run as Administrator)."
+          }
+          $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = $errText })
         }
         continue
       }
-      $existing = $rk.GetValue($item.valueName, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-      if ($null -ne $existing) {
-        $rk.DeleteValue($item.valueName, $true)
+
+      $exactName = $rk.GetValueNames() | Where-Object { $_ -ieq $item.valueName } | Select-Object -First 1
+      if ($null -ne $exactName) {
+        $rk.DeleteValue([string]$exactName, $true)
       }
       $rk.Close()
 
@@ -1995,8 +2021,7 @@ foreach ($item in $targets) {
       $verifyKey = $root.OpenSubKey($item.registryPath, $false)
       $stillThere = $false
       if ($verifyKey) {
-        $names = $verifyKey.GetValueNames()
-        $stillThere = $names -contains $item.valueName
+        $stillThere = @($verifyKey.GetValueNames() | Where-Object { $_ -ieq $item.valueName }).Count -gt 0
         $verifyKey.Close()
       }
       if ($stillThere) {
@@ -2005,12 +2030,15 @@ foreach ($item in $targets) {
         $cleanedIds.Add([string]$item.id)
       }
     } elseif ($item.kind -eq 'key') {
-      $psPath = "$($item.hive):\\$($item.registryPath)"
-      if (Test-Path -LiteralPath $psPath) {
-        Remove-Item -LiteralPath $psPath -Recurse -ErrorAction Stop
+      $existingKey = $root.OpenSubKey($item.registryPath, $false)
+      if ($existingKey) {
+        $existingKey.Close()
+        $root.DeleteSubKeyTree($item.registryPath)
       }
       # Re-verify key no longer exists
-      if (Test-Path -LiteralPath $psPath) {
+      $verifyKey = $root.OpenSubKey($item.registryPath, $false)
+      if ($verifyKey) {
+        $verifyKey.Close()
         $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = 'Verification failed: key still exists after deletion.' })
       } else {
         $cleanedIds.Add([string]$item.id)
@@ -2019,7 +2047,11 @@ foreach ($item in $targets) {
   } catch {
     $msg = $_.Exception.Message
     if ($msg -match 'Requested registry access is not allowed|UnauthorizedAccess') {
-      $msg = 'Administrator privileges required to modify this HKLM registry entry.'
+      if ($isElevated) {
+        $msg = "Protected registry ACL denied modification even as Administrator: $($item.hive)\\$($item.registryPath)"
+      } else {
+        $msg = "Administrator privileges required to modify $($item.hive)\\$($item.registryPath)"
+      }
     }
     $failedList.Add([PSCustomObject]@{ id = [string]$item.id; error = $msg })
   }
@@ -2032,7 +2064,7 @@ foreach ($item in $targets) {
 `;
 
   try {
-    const out = await runPowerShell(ps, 25000);
+    const out = await runPowerShell(ps, 45000);
     if (!out) {
       return {
         mode: 'native',
@@ -2068,6 +2100,12 @@ foreach ($item in $targets) {
       backupPath,
       verifiedAt,
     };
+  } finally {
+    try {
+      if (fs.existsSync(tmpJsonPath)) fs.unlinkSync(tmpJsonPath);
+    } catch {
+      // Ignore temp cleanup errors
+    }
   }
 }
 

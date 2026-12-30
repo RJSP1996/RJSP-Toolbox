@@ -269,10 +269,15 @@ export const RegistryCleanerTab: React.FC<RegistryCleanerTabProps> = ({
                   ? `Verified ${lastCleanResult.cleanedIds.length} registry entry/entries removed`
                   : `Preview simulation: cleared ${lastCleanResult.cleanedIds.length} sample entry/entries (no Windows Registry touched)`}
                 {lastCleanResult.failed.length > 0
-                  ? ` · ${lastCleanResult.failed.length} failed (see errors below; try Run as Administrator for HKLM keys)`
+                  ? ` · ${lastCleanResult.failed.length} failed (see per-item details below)`
                   : '.'}
               </span>
             </div>
+            {lastCleanResult.failed.length > 0 && (
+              <div className="font-mono text-[11px] text-[#FCA5A5] break-all">
+                Reason: {lastCleanResult.failed[0].error}
+              </div>
+            )}
             {lastCleanResult.backupPath && (
               <div className="font-mono text-[11px] text-[#9BA1AE] break-all">
                 Rollback .REG Backup: {lastCleanResult.backupPath}
