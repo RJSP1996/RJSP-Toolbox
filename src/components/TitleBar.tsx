@@ -7,6 +7,7 @@ import {
   Settings,
   Download,
   ShieldCheck,
+  ShieldAlert,
   ArrowRight,
   Search,
 } from 'lucide-react';
@@ -15,9 +16,12 @@ import type { SystemHealthScore, TabId } from '../core/types';
 
 interface TitleBarProps {
   isMaximized: boolean;
+  isNativeDesktop?: boolean;
+  isAdmin?: boolean;
   showInstallerButton: boolean;
   healthScore: SystemHealthScore;
   onNavigateTab: (tab: TabId) => void;
+  onRelaunchAsAdmin?: () => void;
   onMinimize: () => void;
   onToggleMaximize: () => void;
   onClose: () => void;
@@ -28,9 +32,12 @@ interface TitleBarProps {
 
 export const TitleBar: React.FC<TitleBarProps> = ({
   isMaximized,
+  isNativeDesktop = false,
+  isAdmin = false,
   showInstallerButton,
   healthScore,
   onNavigateTab,
+  onRelaunchAsAdmin,
   onMinimize,
   onToggleMaximize,
   onClose,
@@ -173,6 +180,29 @@ export const TitleBar: React.FC<TitleBarProps> = ({
       </div>
 
       <div className="app-no-drag flex items-center gap-1 shrink-0">
+        {isNativeDesktop && (
+          isAdmin ? (
+            <span
+              title="Running with Windows Administrator privileges"
+              className="mr-1 inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2F3B36] bg-[#1C2622] px-2.5 text-[11px] font-semibold text-[#34D399] whitespace-nowrap"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Admin</span>
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={onRelaunchAsAdmin}
+              title="Click to relaunch RJSP Toolbox with Windows Administrator UAC elevation"
+              className="btn-press mr-1 inline-flex h-7 items-center gap-1.5 rounded-md border border-[#523D22] bg-[#271F14] px-2.5 text-[11px] font-semibold text-[#FBBF24] hover:border-[#F59E0B] hover:bg-[#332717] focus-visible:outline-2 focus-visible:outline-[#F59E0B] whitespace-nowrap"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="sm:hidden">Elevate</span>
+              <span className="hidden sm:inline">Relaunch as Admin</span>
+            </button>
+          )
+        )}
+
         {showInstallerButton && (
           <button
             type="button"

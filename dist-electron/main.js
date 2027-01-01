@@ -84,6 +84,44 @@ function expandWinPath(rawPath) {
   const winDir = process.env.SystemRoot || "C:\\Windows";
   return rawPath.replace(/%USERPROFILE%/gi, userProfile).replace(/%LOCALAPPDATA%/gi, localAppData).replace(/%APPDATA%/gi, appData).replace(/%TEMP%/gi, tempDir).replace(/%WINDIR%/gi, winDir);
 }
+function formatWinActionError(err, fallback) {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  if (/Access is denied|PermissionDenied|UnauthorizedAccess|requires elevation/i.test(cleaned)) {
+    return 'Administrator privileges required \u2014 click "Relaunch as Admin" in the titlebar.';
+  }
+  return cleaned || fallback;
+}
+async function isProcessAdminWindows() {
+  if (process.platform !== "win32") return false;
+  try {
+    const out = await runPowerShell(
+      `([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`,
+      5e3
+    );
+    return /^true$/i.test(out.trim());
+  } catch {
+    return false;
+  }
+}
+async function relaunchAsAdminWindows(appPath) {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Administrator elevation is only supported on Windows." };
+  }
+  const exe = process.execPath.replace(/'/g, "''");
+  const isElectronDev = /electron(\.exe)?$/i.test(import_node_path.default.basename(process.execPath)) && Boolean(appPath);
+  const argLiteral = isElectronDev && appPath ? `'${appPath.replace(/'/g, "''")}'` : "";
+  const ps = argLiteral ? `Start-Process -FilePath '${exe}' -ArgumentList ${argLiteral} -Verb RunAs` : `Start-Process -FilePath '${exe}' -Verb RunAs`;
+  try {
+    await runPowerShell(ps, 15e3);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, "UAC elevation prompt was cancelled or declined.")
+    };
+  }
+}
 async function runPowerShell(script, timeoutMs = 15e3) {
   if (process.platform !== "win32") return "";
   const encoded = Buffer.from(script, "utf16le").toString("base64");
@@ -138,11 +176,13 @@ async function scanLiveJunkCategories() {
     },
     {
       id: "jk-browser-cache",
-      name: "Edge, Chrome & Firefox Media Caches",
+      name: "Edge, Chrome, Brave & Firefox Caches",
       description: "Cached images, GPU shaders, and code caches while keeping saved cookies.",
       paths: [
         "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data\\Default\\Cache",
-        "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Cache"
+        "%LOCALAPPDATA%\\Google\\Chrome\\User Data\\Default\\Cache",
+        "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data\\Default\\Cache",
+        "%LOCALAPPDATA%\\Mozilla\\Firefox\\Profiles"
       ],
       safeAutoClean: true,
       selected: true
@@ -158,8 +198,23 @@ async function scanLiveJunkCategories() {
     {
       id: "jk-shader",
       name: "DirectX & GPU Shader Cache",
-      description: "Stale compiled pipeline shaders and DXCache thumbnails.",
-      paths: ["%LOCALAPPDATA%\\D3DSCache", "%LOCALAPPDATA%\\NVIDIA\\DXCache"],
+      description: "Stale compiled pipeline shaders (DirectX, NVIDIA DX/GLCache, AMD & Intel caches).",
+      paths: [
+        "%LOCALAPPDATA%\\D3DSCache",
+        "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+        "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+        "%LOCALAPPDATA%\\AMD\\DxCache",
+        "%LOCALAPPDATA%\\AMD\\VkCache",
+        "%LOCALAPPDATA%\\Intel\\ShaderCache"
+      ],
+      safeAutoClean: true,
+      selected: true
+    },
+    {
+      id: "jk-thumb-cache",
+      name: "Explorer Thumbnail & Icon Cache",
+      description: "Rebuilds stale Windows Explorer thumbcache and iconcache database files.",
+      paths: ["%LOCALAPPDATA%\\Microsoft\\Windows\\Explorer"],
       safeAutoClean: true,
       selected: true
     },
@@ -168,6 +223,29 @@ async function scanLiveJunkCategories() {
       name: "Stale Prefetch & Crash Dumps",
       description: "Application prefetch traces and WER memory dump logs.",
       paths: ["C:\\Windows\\Prefetch", "%LOCALAPPDATA%\\CrashDumps"],
+      safeAutoClean: true,
+      selected: true
+    },
+    {
+      id: "jk-logs-wer",
+      name: "Windows Error Reports & Logs",
+      description: "Queued telemetry crash reports and archived diagnostic error dumps.",
+      paths: [
+        "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue",
+        "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportArchive",
+        "C:\\ProgramData\\Microsoft\\Windows\\WER\\ReportQueue"
+      ],
+      safeAutoClean: true,
+      selected: true
+    },
+    {
+      id: "jk-defender-logs",
+      name: "Windows Defender Scan History & Logs",
+      description: "Archived Microsoft Defender diagnostic logs, support dumps, and old scan history.",
+      paths: [
+        "C:\\ProgramData\\Microsoft\\Windows Defender\\Scans\\History",
+        "C:\\ProgramData\\Microsoft\\Windows Defender\\Support"
+      ],
       safeAutoClean: true,
       selected: true
     }
@@ -257,25 +335,32 @@ $roots = @(
   'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
   'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'
 )
+$seenApp = @{}
 $apps = @(Get-ItemProperty $roots -ErrorAction SilentlyContinue |
   Where-Object { $_.DisplayName -and -not $_.SystemComponent -and $_.UninstallString } |
-  Select-Object -First 40 DisplayName, Publisher, DisplayVersion, EstimatedSize, InstallDate, UninstallString, PSChildName |
+  Sort-Object DisplayName |
+  Select-Object -First 300 DisplayName, Publisher, DisplayVersion, EstimatedSize, InstallDate, UninstallString, InstallLocation, PSChildName |
   ForEach-Object {
+    $appId = "reg-$($_.PSChildName -replace '[^a-zA-Z0-9]', '_')"
+    if ($seenApp.ContainsKey($appId)) { return }
+    $seenApp[$appId] = $true
     $kb = if ($_.EstimatedSize) { [int64]$_.EstimatedSize } else { 65536 }
     [PSCustomObject]@{
-      id = "reg-$($_.PSChildName -replace '[^a-zA-Z0-9]', '_')"
+      id = $appId
       name = $_.DisplayName
       publisher = if ($_.Publisher) { $_.Publisher } else { 'Publisher' }
       version = if ($_.DisplayVersion) { $_.DisplayVersion } else { '1.0' }
       sizeBytes = $kb * 1024
       installDate = if ($_.InstallDate -match '^\\d{8}$') { "$($_.InstallDate.Substring(0,4))-$($_.InstallDate.Substring(4,2))-$($_.InstallDate.Substring(6,2))" } else { 'Installed' }
       uninstallString = $_.UninstallString
+      installLocation = if ($_.InstallLocation) { [string]$_.InstallLocation } else { $null }
       leftovers = @()
     }
   })
 
 $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.Name -match 'Clipchamp|Teams|BingNews|BingWeather|Solitaire|XboxGamingOverlay|Zune|People|FeedbackHub|GetHelp' } |
-  Select-Object -First 20 Name, Publisher, PackageFullName, Version |
+  Sort-Object Name |
+  Select-Object -First 50 Name, Publisher, PackageFullName, Version |
   ForEach-Object {
     [PSCustomObject]@{
       id = "appx-$($_.Name -replace '[^a-zA-Z0-9]', '_')"
@@ -307,27 +392,117 @@ $appx = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_
     return { startupItems: [], programs: [], appxPackages: [] };
   }
 }
+async function getInstalledSoftwareFingerprintWindows() {
+  if (process.platform !== "win32") return "";
+  const ps = `
+$u = @(
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKLM:\\Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall',
+  'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run',
+  'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
+)
+$parts = foreach ($r in $u) {
+  if (Test-Path $r) {
+    if ($r -match '\\\\Uninstall$') {
+      $subs = (Get-ChildItem $r -ErrorAction SilentlyContinue | Select-Object -ExpandProperty PSChildName | Sort-Object) -join ','
+      "$r:$subs"
+    } else {
+      $props = Get-ItemProperty $r -ErrorAction SilentlyContinue
+      $names = ($props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | Select-Object -ExpandProperty Name | Sort-Object) -join ','
+      "$r:$names"
+    }
+  }
+}
+$appx = (Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { -not $_.IsFramework -and -not $_.NonRemovable -and $_.Name -match 'Clipchamp|Teams|BingNews|BingWeather|Solitaire|XboxGamingOverlay|Zune|People|FeedbackHub|GetHelp' } | Select-Object -ExpandProperty PackageFullName | Sort-Object) -join ','
+($parts -join '|') + '||' + $appx
+`;
+  try {
+    const raw = (await runPowerShell(ps, 6e3)).trim();
+    if (!raw) return "";
+    return import_node_crypto.default.createHash("sha256").update(raw).digest("hex");
+  } catch {
+    return "";
+  }
+}
+async function scanInstalledSoftwareSnapshotWindows() {
+  return scanFastStartupProgramsAndAppx();
+}
+async function scanPrivacyTweaksStateWindows() {
+  if (process.platform !== "win32") return {};
+  const ps = `
+$state = @{}
+try {
+  $svc = Get-Service DiagTrack -ErrorAction SilentlyContinue
+  $state['tw-diagtrack'] = ($null -ne $svc -and $svc.StartType -eq 'Disabled')
+} catch { $state['tw-diagtrack'] = $false }
+try {
+  $v = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo' -Name 'Enabled' -ErrorAction SilentlyContinue).Enabled
+  $state['tw-ad-id'] = ($v -eq 0)
+} catch { $state['tw-ad-id'] = $false }
+try {
+  $v = (Get-ItemProperty 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Name 'DisableSearchBoxSuggestions' -ErrorAction SilentlyContinue).DisableSearchBoxSuggestions
+  $state['tw-bing-search'] = ($v -eq 1)
+} catch { $state['tw-bing-search'] = $false }
+try {
+  $svc = Get-Service WerSvc -ErrorAction SilentlyContinue
+  $state['tw-wersvc'] = ($null -ne $svc -and $svc.StartType -eq 'Disabled')
+} catch { $state['tw-wersvc'] = $false }
+try {
+  $svc = Get-Service SysMain -ErrorAction SilentlyContinue
+  $state['tw-sysmain'] = ($null -ne $svc -and $svc.StartType -eq 'Disabled')
+} catch { $state['tw-sysmain'] = $false }
+try {
+  $v = (Get-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager' -Name 'SubscribedContent-338389Enabled' -ErrorAction SilentlyContinue).'SubscribedContent-338389Enabled'
+  $state['tw-suggestions'] = ($v -eq 0)
+} catch { $state['tw-suggestions'] = $false }
+$state | ConvertTo-Json -Compress
+`;
+  try {
+    const out = await runPowerShell(ps, 7e3);
+    if (!out) return {};
+    return JSON.parse(out);
+  } catch {
+    return {};
+  }
+}
 async function getInitialNativeSnapshot() {
   const memTotalGb = Number((import_node_os.default.totalmem() / 1024 ** 3).toFixed(1));
   const memUsedGb = Number(((import_node_os.default.totalmem() - import_node_os.default.freemem()) / 1024 ** 3).toFixed(1));
   if (process.platform !== "win32") {
     return {
+      isAdmin: false,
       metrics: { memoryTotalGb: memTotalGb, memoryUsedGb: memUsedGb }
     };
   }
-  const [consolidated, junkCategories, powerPlans] = await Promise.all([
+  const [isAdmin, consolidated, junkCategories, powerPlans, privacyTweaksState, storageRoots] = await Promise.all([
+    isProcessAdminWindows(),
     scanFastStartupProgramsAndAppx(),
     scanLiveJunkCategories(),
-    scanLivePowerPlans()
+    scanLivePowerPlans(),
+    scanPrivacyTweaksStateWindows(),
+    getStorageDriveRootsWindows()
   ]);
   return {
+    isAdmin,
     startupItems: consolidated.startupItems,
     junkCategories,
     programs: consolidated.programs,
     powerPlans,
     appxPackages: consolidated.appxPackages,
+    privacyTweaksState,
+    storageRoots: storageRoots.length > 0 ? storageRoots : void 0,
     metrics: { memoryTotalGb: memTotalGb, memoryUsedGb: memUsedGb }
   };
+}
+async function computeFileSha256Full(filePath) {
+  return await new Promise((resolve, reject) => {
+    const hash = import_node_crypto.default.createHash("sha256");
+    const stream = import_node_fs.default.createReadStream(filePath, { highWaterMark: 1024 * 1024 });
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolve(hash.digest("hex")));
+    stream.on("error", reject);
+  });
 }
 async function scanLargeAndDuplicateFilesNative(folders) {
   const sizeMap = /* @__PURE__ */ new Map();
@@ -376,85 +551,273 @@ async function scanLargeAndDuplicateFilesNative(folders) {
   const duplicates = [];
   for (const [size, paths] of sizeMap.entries()) {
     if (paths.length < 2) continue;
-    const hashGroups = /* @__PURE__ */ new Map();
-    for (const filePath of paths.slice(0, 12)) {
+    const quickGroups = /* @__PURE__ */ new Map();
+    for (const filePath of paths.slice(0, 16)) {
       try {
         const fd = import_node_fs.default.openSync(filePath, "r");
         const sample = Buffer.alloc(Math.min(256 * 1024, size));
         import_node_fs.default.readSync(fd, sample, 0, sample.length, 0);
         import_node_fs.default.closeSync(fd);
-        const hash = import_node_crypto.default.createHash("sha256").update(sample).digest("hex").slice(0, 8);
-        const grp = hashGroups.get(hash) ?? [];
+        const quickHash = import_node_crypto.default.createHash("sha256").update(sample).digest("hex");
+        const grp = quickGroups.get(quickHash) ?? [];
         grp.push(filePath);
-        hashGroups.set(hash, grp);
+        quickGroups.set(quickHash, grp);
       } catch {
       }
     }
-    for (const [hash, grp] of hashGroups.entries()) {
-      if (grp.length < 2) continue;
-      for (const dupPath of grp.slice(1)) {
-        const st = import_node_fs.default.statSync(dupPath);
-        duplicates.push({
-          id: `dup-${Buffer.from(dupPath).toString("hex").slice(0, 14)}`,
-          name: import_node_path.default.basename(dupPath),
-          fullPath: dupPath,
-          directory: import_node_path.default.dirname(dupPath),
-          sizeBytes: st.size,
-          kind: "duplicate",
-          hashGroup: `sha256:${hash}`,
-          duplicateCount: grp.length,
-          modifiedDate: st.mtime.toISOString().slice(0, 10)
-        });
+    for (const candidateGroup of quickGroups.values()) {
+      if (candidateGroup.length < 2) continue;
+      const verifiedGroups = /* @__PURE__ */ new Map();
+      for (const filePath of candidateGroup) {
+        try {
+          const fullHash = await computeFileSha256Full(filePath);
+          const grp = verifiedGroups.get(fullHash) ?? [];
+          grp.push(filePath);
+          verifiedGroups.set(fullHash, grp);
+        } catch {
+        }
+      }
+      for (const [fullHash, grp] of verifiedGroups.entries()) {
+        if (grp.length < 2) continue;
+        const shortHash = fullHash.slice(0, 12);
+        for (const dupPath of grp.slice(1)) {
+          const st = import_node_fs.default.statSync(dupPath);
+          duplicates.push({
+            id: `dup-${Buffer.from(dupPath).toString("hex").slice(0, 14)}`,
+            name: import_node_path.default.basename(dupPath),
+            fullPath: dupPath,
+            directory: import_node_path.default.dirname(dupPath),
+            sizeBytes: st.size,
+            kind: "duplicate",
+            hashGroup: `sha256:${shortHash}`,
+            duplicateCount: grp.length,
+            modifiedDate: st.mtime.toISOString().slice(0, 10)
+          });
+        }
       }
     }
   }
   return [...duplicates, ...largeFiles.slice(0, 15)];
 }
 async function quarantinePathsWindows(rawPaths, useRecycleBin) {
-  if (process.platform !== "win32") return true;
+  if (process.platform !== "win32") return { ok: true };
   const resolved = rawPaths.map(expandWinPath).filter((p) => !p.includes("*"));
-  if (resolved.length === 0) return true;
+  if (resolved.length === 0) return { ok: true };
   const joined = resolved.map((p) => `'${p.replace(/'/g, "''")}'`).join(",");
   const ps = useRecycleBin ? `
 Add-Type -AssemblyName Microsoft.VisualBasic
+$removed = 0
+$failed = 0
+$lastErr = ''
 foreach ($target in @(${joined})) {
-  if (Test-Path $target) {
-    $item = Get-Item $target -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $target) {
+    $item = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
     if ($item -is [System.IO.DirectoryInfo]) {
-      Get-ChildItem -Path $target -Force -ErrorAction SilentlyContinue | ForEach-Object {
+      Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue | ForEach-Object {
         try {
           if ($_.PSIsContainer) {
             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($_.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
           } else {
             [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($_.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
           }
-        } catch {}
+          $removed++
+        } catch {
+          $failed++
+          $lastErr = $_.Exception.Message
+        }
       }
     } elseif ($item) {
       try {
         [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($item.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')
-      } catch {}
+        $removed++
+      } catch {
+        $failed++
+        $lastErr = $_.Exception.Message
+      }
     }
   }
 }
+[PSCustomObject]@{ removed = $removed; failed = $failed; error = $lastErr } | ConvertTo-Json -Compress
 ` : `
+$removed = 0
+$failed = 0
+$lastErr = ''
 foreach ($target in @(${joined})) {
-  if (Test-Path $target) {
-    $item = Get-Item $target -ErrorAction SilentlyContinue
-    if ($item -is [System.IO.DirectoryInfo]) {
-      Get-ChildItem -Path $target -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-    } else {
-      Remove-Item -Path $target -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $target) {
+    $item = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
+    try {
+      if ($item -is [System.IO.DirectoryInfo]) {
+        Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction Stop
+      } elseif ($item) {
+        Remove-Item -LiteralPath $target -Force -ErrorAction Stop
+      }
+      $removed++
+    } catch {
+      $failed++
+      $lastErr = $_.Exception.Message
     }
   }
 }
+[PSCustomObject]@{ removed = $removed; failed = $failed; error = $lastErr } | ConvertTo-Json -Compress
 `;
   try {
-    await runPowerShell(ps, 2e4);
-    return true;
-  } catch {
-    return false;
+    const out = await runPowerShell(ps, 2e4);
+    if (out) {
+      const parsed = JSON.parse(out);
+      if ((parsed.failed ?? 0) > 0 && (parsed.removed ?? 0) === 0) {
+        return {
+          ok: false,
+          error: formatWinActionError(parsed.error, "Target path could not be removed (file in use or access denied).")
+        };
+      }
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, "Failed to remove selected path.")
+    };
   }
+}
+async function cleanJunkCategoriesWindows(opts, onProgress) {
+  const verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const resolved = (opts.paths ?? []).map(expandWinPath).filter((p) => p.length > 3 && !p.includes("*"));
+  if (process.platform !== "win32") {
+    return {
+      mode: "native",
+      ok: true,
+      cleanedBytes: 0,
+      filesRemoved: 0,
+      skippedLockedCount: 0,
+      updatedCategories: opts.categories ?? [],
+      verifiedAt
+    };
+  }
+  onProgress?.({
+    operation: "junk-clean",
+    percent: 15,
+    message: "Measuring junk target directories before cleanup..."
+  });
+  const beforeCategories = await scanLiveJunkCategories();
+  if (resolved.length === 0) {
+    return {
+      mode: "native",
+      ok: true,
+      cleanedBytes: 0,
+      filesRemoved: 0,
+      skippedLockedCount: 0,
+      updatedCategories: beforeCategories,
+      verifiedAt
+    };
+  }
+  const tmpListPath = import_node_path.default.join(
+    import_node_os.default.tmpdir(),
+    `rjsp-junk-clean-${Date.now()}-${import_node_crypto.default.randomBytes(4).toString("hex")}.txt`
+  );
+  import_node_fs.default.writeFileSync(tmpListPath, resolved.join("\n"), "utf-8");
+  const escapedListPath = tmpListPath.replace(/'/g, "''");
+  onProgress?.({
+    operation: "junk-clean",
+    percent: 45,
+    message: opts.useRecycleBin ? `Quarantining items across ${resolved.length} Windows paths to Recycle Bin...` : `Removing temporary files across ${resolved.length} Windows paths...`
+  });
+  const ps = `
+${opts.useRecycleBin ? "Add-Type -AssemblyName Microsoft.VisualBasic" : ""}
+$targets = [System.IO.File]::ReadAllLines('${escapedListPath}', [System.Text.Encoding]::UTF8)
+[int64]$removedBytes = 0
+[int]$removedFiles = 0
+[int]$skippedCount = 0
+
+foreach ($raw in $targets) {
+  $target = $raw.Trim()
+  if ([string]::IsNullOrWhiteSpace($target) -or -not (Test-Path -LiteralPath $target)) { continue }
+  $item = Get-Item -LiteralPath $target -ErrorAction SilentlyContinue
+  if ($item -is [System.IO.DirectoryInfo]) {
+    $isExplorerCache = ($target -match '\\\\Microsoft\\\\Windows\\\\Explorer$')
+    $children = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue
+    foreach ($c in $children) {
+      if ($isExplorerCache -and ($c.PSIsContainer -or $c.Name -notmatch '^(thumbcache|iconcache).*\\.db$')) {
+        continue
+      }
+      try {
+        if ($c.PSIsContainer) {
+          $subFiles = @(Get-ChildItem -LiteralPath $c.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
+          $treeBytes = ($subFiles | Measure-Object -Property Length -Sum).Sum
+          ${opts.useRecycleBin ? `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($c.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')` : `Remove-Item -LiteralPath $c.FullName -Recurse -Force -ErrorAction Stop`}
+          $removedBytes += [int64]($treeBytes)
+          $removedFiles += [Math]::Max(1, $subFiles.Count)
+        } else {
+          $len = [int64]$c.Length
+          ${opts.useRecycleBin ? `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($c.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')` : `Remove-Item -LiteralPath $c.FullName -Force -ErrorAction Stop`}
+          $removedBytes += $len
+          $removedFiles += 1
+        }
+      } catch {
+        $skippedCount += 1
+      }
+    }
+  } elseif ($item) {
+    try {
+      $len = [int64]$item.Length
+      ${opts.useRecycleBin ? `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($item.FullName, 'OnlyErrorDialogs', 'SendToRecycleBin')` : `Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop`}
+      $removedBytes += $len
+      $removedFiles += 1
+    } catch {
+      $skippedCount += 1
+    }
+  }
+}
+
+[PSCustomObject]@{
+  removedBytes = $removedBytes
+  removedFiles = $removedFiles
+  skippedCount = $skippedCount
+} | ConvertTo-Json -Compress
+`;
+  let removedBytes = 0;
+  let filesRemoved = 0;
+  let skippedLockedCount = 0;
+  let cleanError;
+  try {
+    const out = await runPowerShell(ps, 45e3);
+    if (out) {
+      const parsed = JSON.parse(out);
+      removedBytes = Math.max(0, Number(parsed.removedBytes) || 0);
+      filesRemoved = Math.max(0, Number(parsed.removedFiles) || 0);
+      skippedLockedCount = Math.max(0, Number(parsed.skippedCount) || 0);
+    }
+  } catch (err) {
+    cleanError = err instanceof Error ? err.message : "PowerShell junk cleanup failed.";
+  } finally {
+    try {
+      if (import_node_fs.default.existsSync(tmpListPath)) import_node_fs.default.unlinkSync(tmpListPath);
+    } catch {
+    }
+  }
+  onProgress?.({
+    operation: "junk-clean",
+    percent: 85,
+    message: "Re-scanning directories to verify freed disk space..."
+  });
+  const updatedCategories = await scanLiveJunkCategories();
+  const beforeTotal = beforeCategories.reduce((s, c) => s + c.sizeBytes, 0);
+  const afterTotal = updatedCategories.reduce((s, c) => s + c.sizeBytes, 0);
+  const verifiedCleanedBytes = removedBytes > 0 ? removedBytes : Math.max(0, beforeTotal - afterTotal);
+  onProgress?.({
+    operation: "junk-clean",
+    percent: 100,
+    message: "Junk cleanup verified."
+  });
+  return {
+    mode: "native",
+    ok: !cleanError,
+    cleanedBytes: verifiedCleanedBytes,
+    filesRemoved,
+    skippedLockedCount,
+    updatedCategories,
+    error: cleanError,
+    verifiedAt
+  };
 }
 async function toggleStartupRegistryWindows(item) {
   if (process.platform !== "win32" || !item.registryHive || !item.registryPath || !item.valueName) {
@@ -485,33 +848,58 @@ async function switchPowerPlanWindows(planId, guid) {
   }
 }
 async function applyPrivacyTweakWindows(tweakId, enabled) {
-  if (process.platform !== "win32") return true;
+  if (process.platform !== "win32") {
+    return { ok: true, tweakId, verifiedEnabled: enabled };
+  }
   const val = enabled ? 0 : 1;
   const scripts = {
-    "tw-diagtrack": enabled ? `Stop-Service DiagTrack -Force -ErrorAction SilentlyContinue; Set-Service DiagTrack -StartupType Disabled -ErrorAction SilentlyContinue` : `Set-Service DiagTrack -StartupType Automatic -ErrorAction SilentlyContinue`,
-    "tw-ad-id": `New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo' -Name 'Enabled' -Value ${val} -Type DWord`,
-    "tw-bing-search": `New-Item -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Name 'DisableSearchBoxSuggestions' -Value ${enabled ? 1 : 0} -Type DWord`,
-    "tw-wersvc": enabled ? `Stop-Service WerSvc -Force -ErrorAction SilentlyContinue; Set-Service WerSvc -StartupType Disabled -ErrorAction SilentlyContinue` : `Set-Service WerSvc -StartupType Manual -ErrorAction SilentlyContinue`,
-    "tw-sysmain": enabled ? `Stop-Service SysMain -Force -ErrorAction SilentlyContinue; Set-Service SysMain -StartupType Disabled -ErrorAction SilentlyContinue` : `Set-Service SysMain -StartupType Automatic -ErrorAction SilentlyContinue`,
-    "tw-suggestions": `Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager' -Name 'SubscribedContent-338389Enabled' -Value ${val} -Type DWord -ErrorAction SilentlyContinue`
+    "tw-diagtrack": enabled ? `Stop-Service DiagTrack -Force -ErrorAction SilentlyContinue; Set-Service DiagTrack -StartupType Disabled -ErrorAction Stop` : `Set-Service DiagTrack -StartupType Automatic -ErrorAction Stop`,
+    "tw-ad-id": `New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo' -Name 'Enabled' -Value ${val} -Type DWord -ErrorAction Stop`,
+    "tw-bing-search": `New-Item -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Policies\\Microsoft\\Windows\\Explorer' -Name 'DisableSearchBoxSuggestions' -Value ${enabled ? 1 : 0} -Type DWord -ErrorAction Stop`,
+    "tw-wersvc": enabled ? `Stop-Service WerSvc -Force -ErrorAction SilentlyContinue; Set-Service WerSvc -StartupType Disabled -ErrorAction Stop` : `Set-Service WerSvc -StartupType Manual -ErrorAction Stop`,
+    "tw-sysmain": enabled ? `Stop-Service SysMain -Force -ErrorAction SilentlyContinue; Set-Service SysMain -StartupType Disabled -ErrorAction Stop` : `Set-Service SysMain -StartupType Automatic -ErrorAction Stop`,
+    "tw-suggestions": `New-Item -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager' -Force | Out-Null; Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager' -Name 'SubscribedContent-338389Enabled' -Value ${val} -Type DWord -ErrorAction Stop`
   };
   const cmd = scripts[tweakId];
-  if (!cmd) return true;
+  if (!cmd) {
+    return { ok: true, tweakId, verifiedEnabled: enabled };
+  }
   try {
     await runPowerShell(cmd, 8e3);
-    return true;
-  } catch {
-    return false;
+    const liveStates = await scanPrivacyTweaksStateWindows();
+    const verifiedEnabled = tweakId in liveStates ? Boolean(liveStates[tweakId]) : enabled;
+    if (verifiedEnabled !== enabled) {
+      return {
+        ok: false,
+        tweakId,
+        verifiedEnabled,
+        error: "Windows did not retain this setting change (Administrator privileges may be required)."
+      };
+    }
+    return { ok: true, tweakId, verifiedEnabled };
+  } catch (err) {
+    const liveStates = await scanPrivacyTweaksStateWindows();
+    const verifiedEnabled = tweakId in liveStates ? Boolean(liveStates[tweakId]) : !enabled;
+    const msg = err instanceof Error ? err.message : "Failed to update Windows setting.";
+    return {
+      ok: false,
+      tweakId,
+      verifiedEnabled,
+      error: /Access is denied|PermissionDenied|Unauthorized/i.test(msg) ? "Access denied by Windows SCM/Registry \u2014 run RJSP Toolbox as Administrator for service tweaks." : msg
+    };
   }
 }
 async function removeAppxPackageWindows(packageFullName) {
-  if (process.platform !== "win32") return true;
+  if (process.platform !== "win32") return { ok: true };
   const safeName = packageFullName.replace(/'/g, "''");
   try {
-    await runPowerShell(`Remove-AppxPackage -Package '${safeName}' -ErrorAction SilentlyContinue`, 15e3);
-    return true;
-  } catch {
-    return false;
+    await runPowerShell(`Remove-AppxPackage -Package '${safeName}' -ErrorAction Stop`, 2e4);
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, `Failed to remove Windows package ${packageFullName}.`)
+    };
   }
 }
 async function trimStandbyMemoryWindows() {
@@ -532,48 +920,289 @@ foreach ($p in Get-Process) {
     const before = import_node_os.default.freemem();
     await runPowerShell(ps, 1e4);
     const after = import_node_os.default.freemem();
-    const diffMb = Math.max(120, Math.round((after - before) / 1024 ** 2));
+    const diffMb = Math.max(0, Math.round((after - before) / 1024 ** 2));
     return { ok: true, trimmedMb: diffMb };
   } catch {
     return { ok: false, trimmedMb: 0 };
   }
 }
 async function killProcessWindows(pid) {
-  if (process.platform !== "win32") return true;
+  if (process.platform !== "win32") return { ok: true };
   try {
     await execFileAsync("taskkill", ["/PID", String(pid), "/F"], { windowsHide: true });
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, `Unable to terminate process PID ${pid}.`)
+    };
   }
 }
 async function setProcessPriorityWindows(pid, priority) {
-  if (process.platform !== "win32") return true;
+  if (process.platform !== "win32") return { ok: true };
   const targetClass = PRIORITY_PS_MAP[priority] ?? "Normal";
   try {
-    await runPowerShell(`(Get-Process -Id ${pid}).PriorityClass = '${targetClass}'`, 5e3);
-    return true;
-  } catch {
-    return false;
+    await runPowerShell(
+      `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.PriorityClass = '${targetClass}'`,
+      5e3
+    );
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, `Unable to update priority for PID ${pid}.`)
+    };
   }
 }
+var GENERIC_VENDOR_TOKENS = /* @__PURE__ */ new Set([
+  "microsoft",
+  "windows",
+  "corporation",
+  "inc",
+  "llc",
+  "ltd",
+  "gmbh",
+  "software",
+  "publisher",
+  "program",
+  "system",
+  "update",
+  "installer",
+  "runtime",
+  "redistributable",
+  "common",
+  "desktop",
+  "client",
+  "application",
+  "app",
+  "setup",
+  "tool",
+  "tools",
+  "x64",
+  "x86",
+  "64-bit",
+  "32-bit"
+]);
+function extractSafeAppTokens(program) {
+  const candidates = /* @__PURE__ */ new Set();
+  const rawName = program.name.replace(/\([^)]*\)/g, " ").replace(/\b\d+(\.\d+)+\b/g, " ").replace(/[™®©]/g, "").trim();
+  const cleanFullName = rawName.replace(/[\\/:*?"<>|]/g, "").trim();
+  if (cleanFullName.length >= 4 && !GENERIC_VENDOR_TOKENS.has(cleanFullName.toLowerCase())) {
+    candidates.add(cleanFullName);
+  }
+  const firstWord = cleanFullName.split(/\s+/)[0] ?? "";
+  if (firstWord.length >= 5 && !GENERIC_VENDOR_TOKENS.has(firstWord.toLowerCase())) {
+    candidates.add(firstWord);
+  }
+  const rawPub = (program.publisher || "").replace(/\b(Inc\.?|LLC|Ltd\.?|Corp\.?|Corporation|GmbH|Co\.?)\b/gi, "").replace(/[\\/:*?"<>|™®©]/g, "").trim();
+  if (rawPub.length >= 4 && !GENERIC_VENDOR_TOKENS.has(rawPub.toLowerCase())) {
+    candidates.add(rawPub);
+  }
+  return Array.from(candidates).slice(0, 5);
+}
+async function scanProgramLeftoversWindows(program) {
+  if (process.platform !== "win32") return program.leftovers ?? [];
+  const leftovers = [];
+  const seenPaths = /* @__PURE__ */ new Set();
+  const tokens = extractSafeAppTokens(program);
+  const addFolder = (dirPath) => {
+    const normalized = import_node_path.default.resolve(dirPath);
+    const key = normalized.toLowerCase();
+    if (seenPaths.has(key)) return;
+    if (/^[a-z]:\\(windows|users|programdata|program files|program files \(x86\))?\\?$/i.test(key)) {
+      return;
+    }
+    if (!import_node_fs.default.existsSync(normalized)) return;
+    try {
+      const st = import_node_fs.default.statSync(normalized);
+      if (!st.isDirectory()) return;
+      const stats = measureDirShallowStats(normalized);
+      seenPaths.add(key);
+      leftovers.push({
+        id: `lo-${Buffer.from(key).toString("hex").slice(0, 12)}`,
+        path: normalized,
+        type: "folder",
+        sizeBytes: stats.sizeBytes
+      });
+    } catch {
+    }
+  };
+  if (program.installLocation) {
+    const loc = program.installLocation.trim().replace(/^"|"$/g, "");
+    if (loc.length > 5 && !/^C:\\Windows/i.test(loc)) {
+      addFolder(loc);
+    }
+  }
+  const baseRoots = [
+    process.env.APPDATA || import_node_path.default.join(import_node_os.default.homedir(), "AppData", "Roaming"),
+    process.env.LOCALAPPDATA || import_node_path.default.join(import_node_os.default.homedir(), "AppData", "Local"),
+    "C:\\ProgramData",
+    process.env["ProgramFiles"] || "C:\\Program Files",
+    process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)"
+  ];
+  for (const rootDir of baseRoots) {
+    if (!rootDir || !import_node_fs.default.existsSync(rootDir)) continue;
+    for (const token of tokens) {
+      addFolder(import_node_path.default.join(rootDir, token));
+    }
+  }
+  if (tokens.length > 0) {
+    const tokenListLiteral = tokens.map((t) => `'${t.replace(/'/g, "''")}'`).join(",");
+    const ps = `
+$tokens = @(${tokenListLiteral})
+$regHits = @()
+$bases = @(
+  @{ Hive='HKCU'; Prefix='HKCU:\\Software'; Display='HKCU\\Software' },
+  @{ Hive='HKLM'; Prefix='HKLM:\\SOFTWARE'; Display='HKLM\\SOFTWARE' },
+  @{ Hive='HKLM'; Prefix='HKLM:\\SOFTWARE\\WOW6432Node'; Display='HKLM\\SOFTWARE\\WOW6432Node' }
+)
+foreach ($b in $bases) {
+  foreach ($tok in $tokens) {
+    $cand = Join-Path $b.Prefix $tok
+    if (Test-Path -LiteralPath $cand) {
+      $valCount = 0
+      try {
+        $k = Get-Item -LiteralPath $cand -ErrorAction SilentlyContinue
+        if ($k) { $valCount = ($k.ValueCount + $k.SubKeyCount) }
+      } catch {}
+      $regHits += [PSCustomObject]@{
+        path = "$($b.Display)\\$tok"
+        sizeBytes = [math]::Max(4096, $valCount * 4096)
+      }
+    }
+  }
+}
+$regHits | ConvertTo-Json -Compress
+`;
+    try {
+      const out = await runPowerShell(ps, 6e3);
+      if (out) {
+        const parsed = JSON.parse(out);
+        const arr = Array.isArray(parsed) ? parsed : [parsed];
+        for (const hit of arr) {
+          if (!hit?.path) continue;
+          const key = hit.path.toLowerCase();
+          if (seenPaths.has(key)) continue;
+          seenPaths.add(key);
+          leftovers.push({
+            id: `lo-reg-${Buffer.from(key).toString("hex").slice(0, 12)}`,
+            path: hit.path,
+            type: "registry",
+            sizeBytes: Number(hit.sizeBytes) || 4096
+          });
+        }
+      }
+    } catch {
+    }
+  }
+  return leftovers;
+}
 async function uninstallProgramWindows(opts) {
-  if (process.platform !== "win32") return true;
+  const name = opts.program.name;
+  if (process.platform !== "win32") {
+    return {
+      ok: true,
+      programName: name,
+      reclaimedBytes: opts.program.sizeBytes,
+      purgedLeftovers: 0,
+      restorePointCreated: opts.createRestorePoint,
+      registryBackupCreated: opts.backupRegistry
+    };
+  }
+  let restorePointCreated = false;
+  let registryBackupCreated = false;
+  let purgedLeftovers = 0;
+  let leftoverReclaimedBytes = 0;
   try {
+    const leftovers = opts.program.leftovers && opts.program.leftovers.length > 0 ? opts.program.leftovers : await scanProgramLeftoversWindows(opts.program);
     if (opts.createRestorePoint) {
-      const desc = `RJSP Toolbox before ${opts.program.name}`.replace(/'/g, "''");
-      await runPowerShell(
-        `Checkpoint-Computer -Description '${desc}' -RestorePointType 'APPLICATION_UNINSTALL' -ErrorAction SilentlyContinue`,
-        2e4
-      );
+      try {
+        const desc = `RJSP Toolbox before ${name}`.replace(/'/g, "''");
+        await runPowerShell(
+          `Checkpoint-Computer -Description '${desc}' -RestorePointType 'APPLICATION_UNINSTALL' -ErrorAction Stop`,
+          25e3
+        );
+        restorePointCreated = true;
+      } catch {
+        restorePointCreated = false;
+      }
+    }
+    if (opts.backupRegistry) {
+      const regLeftovers = leftovers.filter((l) => l.type === "registry");
+      if (regLeftovers.length > 0) {
+        const stamp = (/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-");
+        const backupFile = import_node_path.default.join(getBackupDir(), `uninstall-${stamp}.reg`);
+        try {
+          await execFileAsync("reg.exe", ["export", regLeftovers[0].path, backupFile, "/y"], {
+            timeout: 8e3,
+            windowsHide: true
+          });
+          if (import_node_fs.default.existsSync(backupFile)) registryBackupCreated = true;
+        } catch {
+          registryBackupCreated = false;
+        }
+      }
     }
     if (opts.program.uninstallString) {
-      const safeCmd = opts.program.uninstallString.replace(/'/g, "''");
-      await runPowerShell(`Start-Process cmd.exe -ArgumentList '/c ${safeCmd}' -WindowStyle Hidden -Wait`, 6e4);
+      const rawCmd = opts.program.uninstallString.trim();
+      const msiMatch = rawCmd.match(/msiexec(?:\.exe)?\s+(?:\/[ix]\s*)?(\{[0-9a-fA-F-]{36}\})/i);
+      const psRun = msiMatch ? `$p = Start-Process msiexec.exe -ArgumentList '/x ${msiMatch[1]} /qb! /norestart' -PassThru -Wait; exit $p.ExitCode` : `$p = Start-Process cmd.exe -ArgumentList '/c ${rawCmd.replace(/'/g, "''")}' -PassThru -Wait; exit $p.ExitCode`;
+      try {
+        await runPowerShell(psRun, 12e4);
+      } catch (uninstErr) {
+        return {
+          ok: false,
+          error: formatWinActionError(
+            uninstErr,
+            `Uninstaller for ${name} exited with an error or requires Administrator privileges.`
+          ),
+          programName: name,
+          reclaimedBytes: 0,
+          purgedLeftovers: 0,
+          restorePointCreated,
+          registryBackupCreated
+        };
+      }
     }
-    return true;
-  } catch {
-    return false;
+    if (opts.purgeLeftovers && leftovers.length > 0) {
+      const folderPaths = leftovers.filter((l) => l.type !== "registry").map((l) => l.path);
+      if (folderPaths.length > 0) {
+        const fRes = await quarantinePathsWindows(folderPaths, opts.quarantineToRecycleBin);
+        if (fRes.ok) {
+          for (const fl of leftovers.filter((l) => l.type !== "registry")) {
+            purgedLeftovers += 1;
+            leftoverReclaimedBytes += fl.sizeBytes;
+          }
+        }
+      }
+      for (const rl of leftovers.filter((l) => l.type === "registry")) {
+        const psKey = rl.path.replace(/^HKCU\\/i, "HKCU:\\").replace(/^HKLM\\/i, "HKLM:\\");
+        try {
+          await runPowerShell(`Remove-Item -LiteralPath '${psKey.replace(/'/g, "''")}' -Recurse -Force -ErrorAction Stop`, 6e3);
+          purgedLeftovers += 1;
+          leftoverReclaimedBytes += rl.sizeBytes;
+        } catch {
+        }
+      }
+    }
+    return {
+      ok: true,
+      programName: name,
+      reclaimedBytes: opts.program.sizeBytes + leftoverReclaimedBytes,
+      purgedLeftovers,
+      restorePointCreated,
+      registryBackupCreated
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, `Failed to uninstall ${name}.`),
+      programName: name,
+      reclaimedBytes: 0,
+      purgedLeftovers,
+      restorePointCreated,
+      registryBackupCreated
+    };
   }
 }
 var cachedLiveSnapshot = null;
@@ -716,49 +1345,58 @@ async function syncWindowsLoginStartup(launchAtStartupMinimized) {
 }
 var IPV4_REGEX = /^(?:\d{1,3}\.){3}\d{1,3}$/;
 async function switchDnsProviderWindows(primary, secondary, isDhcp) {
-  if (process.platform !== "win32") return false;
+  if (process.platform !== "win32") return { ok: true };
   try {
     if (isDhcp) {
       await runPowerShell(
-        `Get-NetAdapter | Where-Object Status -eq 'Up' | Set-DnsClientServerAddress -ResetServerAddresses; ipconfig /flushdns | Out-Null`,
+        `$adapters = Get-NetAdapter | Where-Object Status -eq 'Up'; if (-not $adapters) { throw 'No active network adapter found.' }; foreach ($a in $adapters) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ResetServerAddresses -ErrorAction Stop }; ipconfig /flushdns | Out-Null`,
         12e3
       );
-      return true;
+      return { ok: true };
     }
     if (!IPV4_REGEX.test(primary) || !IPV4_REGEX.test(secondary)) {
-      return false;
+      return { ok: false, error: "Invalid IPv4 DNS address format." };
     }
     await runPowerShell(
-      `$adapters = Get-NetAdapter | Where-Object Status -eq 'Up'; foreach ($a in $adapters) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('${primary}','${secondary}') }; ipconfig /flushdns | Out-Null`,
+      `$adapters = Get-NetAdapter | Where-Object Status -eq 'Up'; if (-not $adapters) { throw 'No active network adapter found.' }; foreach ($a in $adapters) { Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses @('${primary}','${secondary}') -ErrorAction Stop }; ipconfig /flushdns | Out-Null`,
       12e3
     );
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, "Unable to update Windows DNS server addresses.")
+    };
   }
 }
 async function flushDnsCacheWindows() {
-  if (process.platform !== "win32") return false;
+  if (process.platform !== "win32") return { ok: true };
   try {
-    await execFileAsync("ipconfig.exe", ["/flushdns"], {
+    const { stdout } = await execFileAsync("ipconfig.exe", ["/flushdns"], {
       timeout: 8e3,
       windowsHide: true
     });
-    return true;
-  } catch {
-    return false;
+    return { ok: true, output: stdout.trim() };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, "Failed to flush DNS resolver cache.")
+    };
   }
 }
 async function resetNetworkStackWindows() {
-  if (process.platform !== "win32") return false;
+  if (process.platform !== "win32") return { ok: true };
   try {
-    await runPowerShell(
-      `netsh winsock reset | Out-Null; netsh int ip reset | Out-Null; ipconfig /flushdns | Out-Null`,
+    const out = await runPowerShell(
+      `$w = (netsh winsock reset 2>&1) -join ' '; $wCode = $LASTEXITCODE; $i = (netsh int ip reset 2>&1) -join ' '; ipconfig /flushdns | Out-Null; if ($wCode -ne 0 -or $w -match 'elevation|denied') { throw $w }; Write-Output "$w $i"`,
       2e4
     );
-    return true;
-  } catch {
-    return false;
+    return { ok: true, output: out };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, "Winsock / TCP-IP stack reset requires Administrator privileges.")
+    };
   }
 }
 async function runPingSweepWindows(activeDnsHost) {
@@ -822,7 +1460,7 @@ async function restoreBackupWindows(backupPath) {
     return false;
   }
 }
-async function runRepairTaskWindows(taskId) {
+async function runRepairTaskWindows(taskId, onProgress) {
   const start = Date.now();
   if (process.platform !== "win32") {
     return {
@@ -837,66 +1475,154 @@ async function runRepairTaskWindows(taskId) {
   let timeoutMs = 12e4;
   switch (taskId) {
     case "sfc-scan":
-      ps = `sfc /scannow 2>&1 | Out-String`;
+      ps = `sfc /scannow 2>&1`;
       timeoutMs = 3e5;
       break;
     case "dism-restore":
-      ps = `DISM /Online /Cleanup-Image /RestoreHealth 2>&1 | Out-String`;
+      ps = `DISM /Online /Cleanup-Image /RestoreHealth 2>&1`;
       timeoutMs = 3e5;
       break;
     case "wu-reset":
       ps = `
+Write-Output "Stopping Windows Update (wuauserv) and BITS services..."
 Stop-Service -Name wuauserv,bits -Force -ErrorAction SilentlyContinue
+Write-Output "Clearing SoftwareDistribution\\Download payload cache..."
 Remove-Item -Path "$env:SystemRoot\\SoftwareDistribution\\Download\\*" -Recurse -Force -ErrorAction SilentlyContinue
+Write-Output "Restarting BITS and Windows Update services..."
 Start-Service -Name bits,wuauserv -ErrorAction SilentlyContinue
-"Windows Update cache reset completed."
+Write-Output "Windows Update cache reset completed."
 `;
       timeoutMs = 6e4;
       break;
     case "icon-cache":
       ps = `
+Write-Output "Removing iconcache_*.db and thumbcache_*.db files..."
 Remove-Item -Path "$env:LOCALAPPDATA\\Microsoft\\Windows\\Explorer\\iconcache_*.db" -Force -ErrorAction SilentlyContinue
 Remove-Item -Path "$env:LOCALAPPDATA\\Microsoft\\Windows\\Explorer\\thumbcache_*.db" -Force -ErrorAction SilentlyContinue
-"Explorer icon & thumbnail cache cleared."
+Write-Output "Explorer icon & thumbnail cache cleared."
 `;
       timeoutMs = 3e4;
       break;
     case "font-cache":
       ps = `
+Write-Output "Stopping Windows Font Cache service..."
 Stop-Service -Name FontCache -Force -ErrorAction SilentlyContinue
+Write-Output "Starting Windows Font Cache service..."
 Start-Service -Name FontCache -ErrorAction SilentlyContinue
-"FontCache service restarted."
+Write-Output "FontCache service restarted."
 `;
       timeoutMs = 3e4;
       break;
     case "temp-spooler":
       ps = `
+Write-Output "Stopping Print Spooler service..."
 Stop-Service -Name Spooler -Force -ErrorAction SilentlyContinue
+Write-Output "Clearing stuck spooler jobs in System32\\spool\\PRINTERS..."
 Remove-Item -Path "$env:SystemRoot\\System32\\spool\\PRINTERS\\*" -Force -ErrorAction SilentlyContinue
+Write-Output "Starting Print Spooler service..."
 Start-Service -Name Spooler -ErrorAction SilentlyContinue
-"Print Spooler queue cleared and restarted."
+Write-Output "Print Spooler queue cleared and restarted."
 `;
       timeoutMs = 3e4;
       break;
   }
-  try {
-    const out = await runPowerShell(ps, timeoutMs);
-    return {
-      taskId,
-      ok: true,
-      exitCode: 0,
-      output: out || "Completed with no console output.",
-      durationMs: Date.now() - start
+  onProgress?.({
+    operation: "repair",
+    taskId,
+    percent: 5,
+    message: `Starting ${taskId}...`,
+    logLine: `Launching ${taskId} in native PowerShell host...`
+  });
+  return await new Promise((resolve) => {
+    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    const child = (0, import_node_child_process.spawn)(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      { windowsHide: true }
+    );
+    const chunks = [];
+    let buffer = "";
+    let lastPercent = 10;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill();
+      } catch {
+      }
+      resolve({
+        taskId,
+        ok: false,
+        exitCode: 124,
+        output: chunks.join("") + "\nTimed out waiting for repair command.",
+        durationMs: Date.now() - start
+      });
+    }, timeoutMs);
+    const flushLine = (rawLine) => {
+      const cleaned = rawLine.replace(/\0/g, "").trim();
+      if (!cleaned) return;
+      const pctMatch = cleaned.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+      if (pctMatch) {
+        const parsed = Math.min(99, Math.max(lastPercent, Math.round(Number(pctMatch[1]))));
+        lastPercent = parsed;
+      } else {
+        lastPercent = Math.min(95, lastPercent + 6);
+      }
+      onProgress?.({
+        operation: "repair",
+        taskId,
+        percent: lastPercent,
+        message: cleaned,
+        logLine: cleaned
+      });
     };
-  } catch (err) {
-    return {
-      taskId,
-      ok: false,
-      exitCode: 1,
-      output: err instanceof Error ? err.message : "Repair command failed (Administrator privileges may be required).",
-      durationMs: Date.now() - start
+    const handleChunk = (data) => {
+      const text = data.toString("utf8");
+      chunks.push(text);
+      buffer += text;
+      const parts = buffer.split(/\r?\n/);
+      buffer = parts.pop() ?? "";
+      for (const line of parts) {
+        flushLine(line);
+      }
     };
-  }
+    child.stdout?.on("data", handleChunk);
+    child.stderr?.on("data", handleChunk);
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        taskId,
+        ok: false,
+        exitCode: 1,
+        output: err.message || "Repair command failed to launch.",
+        durationMs: Date.now() - start
+      });
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (buffer.trim()) flushLine(buffer);
+      const output = chunks.join("").replace(/\0/g, "").trim();
+      const exitCode = typeof code === "number" ? code : 0;
+      onProgress?.({
+        operation: "repair",
+        taskId,
+        percent: 100,
+        message: exitCode === 0 ? "Repair completed." : `Repair exited with code ${exitCode}.`
+      });
+      resolve({
+        taskId,
+        ok: exitCode === 0,
+        exitCode,
+        output: output || "Completed with no console output.",
+        durationMs: Date.now() - start
+      });
+    });
+  });
 }
 async function getHardwareSpecsWindows() {
   if (process.platform !== "win32") return null;
@@ -1026,8 +1752,10 @@ $tasks = @(
   }
 }
 async function setServiceStateWindows(opts) {
-  if (process.platform !== "win32") return true;
-  if (!SAFE_SERVICE_NAME_REGEX.test(opts.name)) return false;
+  if (process.platform !== "win32") return { ok: true };
+  if (!SAFE_SERVICE_NAME_REGEX.test(opts.name)) {
+    return { ok: false, error: `Invalid Windows service name: ${opts.name}` };
+  }
   const commands = [];
   if (opts.startupType && ["Automatic", "Manual", "Disabled"].includes(opts.startupType)) {
     commands.push(`Set-Service -Name '${opts.name}' -StartupType ${opts.startupType} -ErrorAction Stop`);
@@ -1037,29 +1765,37 @@ async function setServiceStateWindows(opts) {
   } else if (opts.status === "Stopped") {
     commands.push(`Stop-Service -Name '${opts.name}' -Force -ErrorAction Stop`);
   }
-  if (commands.length === 0) return true;
+  if (commands.length === 0) return { ok: true };
   try {
     await runPowerShell(commands.join("; "), 1e4);
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, `Failed to update service ${opts.name}.`)
+    };
   }
 }
 async function setScheduledTaskStateWindows(opts) {
-  if (process.platform !== "win32") return true;
-  if (!opts.taskPath || opts.taskPath.length > 260) return false;
+  if (process.platform !== "win32") return { ok: true };
+  if (!opts.taskPath || opts.taskPath.length > 260) {
+    return { ok: false, error: "Invalid scheduled task path." };
+  }
   const escaped = opts.taskPath.replace(/'/g, "''");
   const action = opts.enabled ? "Enable-ScheduledTask" : "Disable-ScheduledTask";
   const ps = `
 $target = Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { "$($_.TaskPath)$($_.TaskName)" -eq '${escaped}' } | Select-Object -First 1
-if (-not $target) { exit 1 }
+if (-not $target) { throw 'Scheduled task not found.' }
 ${action} -InputObject $target -ErrorAction Stop | Out-Null
 `;
   try {
     await runPowerShell(ps, 1e4);
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: formatWinActionError(err, `Unable to update scheduled task ${opts.taskPath}.`)
+    };
   }
 }
 async function listWingetUpdatesWindows() {
@@ -1072,7 +1808,7 @@ async function listWingetUpdatesWindows() {
     );
     const lines = stdout.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.length > 0);
     const dividerIndex = lines.findIndex((l) => /^-{5,}/.test(l.trim()));
-    if (dividerIndex < 0) return null;
+    if (dividerIndex < 0) return [];
     const items = [];
     for (const row of lines.slice(dividerIndex + 1)) {
       if (/upgrades available/i.test(row)) break;
@@ -1095,7 +1831,7 @@ async function listWingetUpdatesWindows() {
         description: `Available Winget upgrade (${installedVersion.trim()} -> ${availableVersion.trim()}).`
       });
     }
-    return items.length > 0 ? items : null;
+    return items;
   } catch {
     return null;
   }
@@ -1204,6 +1940,70 @@ async function measureDirShallowStatsAsync(dirPath) {
   } catch {
   }
   return { sizeBytes, fileCount };
+}
+async function getStorageDriveRootsWindows() {
+  if (process.platform !== "win32") return [];
+  const ps = `
+Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+  $used = [int64]($_.Size - $_.FreeSpace)
+  [PSCustomObject]@{
+    deviceId = "$($_.DeviceID)\\"
+    label = if ($_.VolumeName) { [string]$_.VolumeName } else { 'Local Disk' }
+    usedBytes = $used
+  }
+} | ConvertTo-Json -Compress
+`;
+  try {
+    const out = await runPowerShell(ps, 6e3);
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    const drives = Array.isArray(parsed) ? parsed : [parsed];
+    const roots = [];
+    for (const d of drives) {
+      if (!d?.deviceId || !import_node_fs.default.existsSync(d.deviceId)) continue;
+      const children = [];
+      try {
+        const entries = await import_node_fs.default.promises.readdir(d.deviceId, { withFileTypes: true });
+        for (const entry of entries) {
+          if (children.length >= 8) break;
+          const full = import_node_path.default.join(d.deviceId, entry.name);
+          if (entry.isDirectory()) {
+            const quick = await measureDirShallowStatsAsync(full);
+            if (quick.sizeBytes > 0) {
+              const lower = full.toLowerCase();
+              const cat = classifyStorageCategory(lower);
+              children.push({
+                id: `tree-${Buffer.from(full).toString("hex").slice(0, 12)}`,
+                name: entry.name,
+                path: full,
+                sizeBytes: quick.sizeBytes,
+                fileCount: quick.fileCount,
+                kind: "folder",
+                category: cat,
+                safeToClean: cat === "cache" || /downloads|backups|temp/i.test(lower)
+              });
+            }
+          }
+        }
+      } catch {
+      }
+      children.sort((a, b) => b.sizeBytes - a.sizeBytes);
+      roots.push({
+        id: `drv-${d.deviceId.replace(/[^a-zA-Z0-9]/g, "").toLowerCase()}`,
+        name: `${d.label} (${d.deviceId.slice(0, 2)})`,
+        path: d.deviceId,
+        sizeBytes: Math.max(0, Number(d.usedBytes) || 0),
+        fileCount: children.reduce((s, c) => s + c.fileCount, 0),
+        kind: "drive",
+        category: "system",
+        safeToClean: false,
+        children
+      });
+    }
+    return roots;
+  } catch {
+    return [];
+  }
 }
 async function scanStorageTreemapWindows(rootPath) {
   if (process.platform !== "win32") return null;
@@ -1326,11 +2126,14 @@ var ALLOWED_REGISTRY_PREFIXES = [
   "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
   "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run",
   "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run",
+  "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
   "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\",
   "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\",
   "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs",
   "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\SharedDLLs",
   "Software\\Classes\\Applications\\",
+  "Software\\Classes\\CLSID\\",
   "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU",
   "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths"
 ];
@@ -1349,8 +2152,9 @@ function isAllowedRegistryTarget(issue) {
   });
   if (!matchedPrefix) return false;
   if (issue.kind === "key") {
-    const isLeafAppPath = (normalizedLower.startsWith("software\\microsoft\\windows\\currentversion\\app paths\\") || normalizedLower.startsWith("software\\classes\\applications\\")) && !normalized.endsWith("\\");
-    return isLeafAppPath;
+    const isLeafAppPath = normalizedLower.startsWith("software\\microsoft\\windows\\currentversion\\app paths\\") || normalizedLower.startsWith("software\\classes\\applications\\");
+    const isClsidLeaf = issue.hive === "HKCU" && /^software\\classes\\clsid\\\{[0-9a-f-]{36}\}$/i.test(normalizedLower);
+    return (isLeafAppPath || isClsidLeaf) && !normalized.endsWith("\\");
   }
   return true;
 }
@@ -1360,8 +2164,13 @@ function getBackupDir() {
   import_node_fs.default.mkdirSync(dir, { recursive: true });
   return dir;
 }
-async function scanRegistryIssuesWindows() {
+async function scanRegistryIssuesWindows(onProgress) {
   if (process.platform !== "win32") return null;
+  onProgress?.({
+    operation: "registry-scan",
+    percent: 15,
+    message: "Scanning HKCU MuiCache, AppCompatFlags, and Startup hives..."
+  });
   const ps = `
 $issues = [System.Collections.Generic.List[object]]::new()
 $seen = [System.Collections.Generic.HashSet[string]]::new()
@@ -1454,23 +2263,44 @@ foreach ($cp in $compatPaths) {
   } catch {}
 }
 
-# 3. Broken Startup Run & RunOnce entries (HKCU + HKLM)
+# 3. Broken Startup Run & RunOnce entries (HKCU + HKLM) + orphaned StartupApproved
 $runTargets = @(
   @{ Hive='HKCU'; Root=[Microsoft.Win32.Registry]::CurrentUser; Path='Software\\Microsoft\\Windows\\CurrentVersion\\Run'; Risk='Safe' },
   @{ Hive='HKCU'; Root=[Microsoft.Win32.Registry]::CurrentUser; Path='Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce'; Risk='Safe' },
   @{ Hive='HKLM'; Root=[Microsoft.Win32.Registry]::LocalMachine; Path='SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run'; Risk='Moderate' },
   @{ Hive='HKLM'; Root=[Microsoft.Win32.Registry]::LocalMachine; Path='SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run'; Risk='Moderate' }
 )
+$activeRunNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($rt in $runTargets) {
   try {
     $rk = $rt.Root.OpenSubKey($rt.Path, $false)
     if ($rk) {
       foreach ($vn in $rk.GetValueNames()) {
         if ([string]::IsNullOrWhiteSpace($vn)) { continue }
+        [void]$activeRunNames.Add($vn)
         $cmdVal = [string]$rk.GetValue($vn, '')
         $missing = Test-MissingTargetPath $cmdVal
         if ($missing) {
           Add-RegIssue $rt.Hive $rt.Path $vn 'value' 'Startup Entries' $rt.Risk "Broken Startup Entry: $vn" 'Startup Run command points to a missing file and triggers a silent launch failure at logon.' $missing $true
+        }
+      }
+      $rk.Close()
+    }
+  } catch {}
+}
+
+$approvedRoots = @(
+  @{ Hive='HKCU'; Root=[Microsoft.Win32.Registry]::CurrentUser; Path='Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'; Risk='Safe' },
+  @{ Hive='HKLM'; Root=[Microsoft.Win32.Registry]::LocalMachine; Path='SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'; Risk='Moderate' }
+)
+foreach ($ar in $approvedRoots) {
+  try {
+    $rk = $ar.Root.OpenSubKey($ar.Path, $false)
+    if ($rk) {
+      foreach ($vn in $rk.GetValueNames()) {
+        if ([string]::IsNullOrWhiteSpace($vn)) { continue }
+        if (-not $activeRunNames.Contains($vn)) {
+          Add-RegIssue $ar.Hive $ar.Path $vn 'value' 'Startup Entries' $ar.Risk "Orphaned StartupApproved Flag: $vn" 'Windows Task Manager startup toggle entry remains even though its Run launcher was removed.' $null $true
         }
       }
       $rk.Close()
@@ -1547,7 +2377,34 @@ try {
   }
 } catch {}
 
-# 7. Explorer RunMRU & TypedPaths (HKCU, unchecked by default)
+# 7. Orphaned per-user COM CLSID InprocServer32 / LocalServer32 registrations (HKCU)
+$clsidBase = 'Software\\Classes\\CLSID'
+try {
+  $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($clsidBase, $false)
+  if ($rk) {
+    $clsidCount = 0
+    foreach ($sub in $rk.GetSubKeyNames()) {
+      if ($clsidCount -ge 450) { break }
+      $clsidCount += 1
+      if ($sub -notmatch '^\\{[0-9a-fA-F-]{36}\\}$') { continue }
+      foreach ($srvType in @('InprocServer32', 'LocalServer32')) {
+        $srvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$clsidBase\\$sub\\$srvType", $false)
+        if ($srvKey) {
+          $srvVal = [string]$srvKey.GetValue('', '')
+          $srvKey.Close()
+          $missing = Test-MissingTargetPath $srvVal
+          if ($missing) {
+            Add-RegIssue 'HKCU' "$clsidBase\\$sub" $null 'key' 'COM & Extensions' 'Safe' "Orphaned COM Server ($srvType)" "Per-user CLSID $sub points to a missing COM DLL or server executable." $missing $true
+            break
+          }
+        }
+      }
+    }
+    $rk.Close()
+  }
+} catch {}
+
+# 8. Explorer RunMRU & TypedPaths (HKCU, unchecked by default)
 $mruPath = 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU'
 try {
   $rk = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($mruPath, $false)
@@ -1579,7 +2436,17 @@ try {
 @($issues) | ConvertTo-Json -Depth 4 -Compress
 `;
   try {
+    onProgress?.({
+      operation: "registry-scan",
+      percent: 55,
+      message: "Inspecting App Paths, SharedDLLs, Open-With, COM CLSID & RunMRU..."
+    });
     const out = await runPowerShell(ps, 2e4);
+    onProgress?.({
+      operation: "registry-scan",
+      percent: 100,
+      message: "Registry scan complete."
+    });
     if (!out) return [];
     const parsed = JSON.parse(out);
     return Array.isArray(parsed) ? parsed : [parsed];
@@ -1805,6 +2672,35 @@ var tray = null;
 var isQuitting = false;
 var minimizeToTrayEnabled = true;
 var scheduledTimer = null;
+var lastScheduledReport = null;
+var scheduledCadenceLabel = "Manual";
+var lastSoftwareFingerprint = "";
+var softwareWatchTimer = null;
+var softwareRefreshInFlight = false;
+var lastFocusRefreshAt = 0;
+async function syncInstalledSoftwareIfChanged(force = false) {
+  if (process.platform !== "win32") return;
+  if (!mainWindow || mainWindow.isDestroyed() || softwareRefreshInFlight) return;
+  softwareRefreshInFlight = true;
+  try {
+    if (!force) {
+      const fp = await getInstalledSoftwareFingerprintWindows();
+      if (!fp) return;
+      if (lastSoftwareFingerprint && fp === lastSoftwareFingerprint) return;
+      lastSoftwareFingerprint = fp;
+    }
+    const snap = await scanInstalledSoftwareSnapshotWindows();
+    if (force) {
+      const fp = await getInstalledSoftwareFingerprintWindows();
+      if (fp) lastSoftwareFingerprint = fp;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("sys:installed-software-changed", snap);
+    }
+  } finally {
+    softwareRefreshInFlight = false;
+  }
+}
 function resolveIconPath(ext) {
   const candidates = [
     import_node_path2.default.join(process.resourcesPath || "", `icon.${ext}`),
@@ -1906,18 +2802,37 @@ function saveWindowBounds(win, immediate = false) {
     boundsSaveTimer = setTimeout(flush, 250);
   }
 }
-function setupTray() {
-  if (tray) return;
-  const pngPath = resolveIconPath("png");
-  const icon = import_electron.nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
-  tray = new import_electron.Tray(icon);
-  tray.setToolTip("RJSP Toolbox \xB7 Automated System Optimizer");
+function emitProgress(event) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("sys:operation-progress", event);
+  }
+}
+function formatTrayBytes(bytes) {
+  if (bytes <= 0) return "0 B";
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+function updateTrayMenu() {
+  if (!tray) return;
+  const statusLabel = lastScheduledReport ? `Last Auto-Clean: ${formatTrayBytes(lastScheduledReport.cleanedBytes)} \xB7 ${lastScheduledReport.trimmedMb} MB RAM` : `Schedule: ${scheduledCadenceLabel}`;
   const menu = import_electron.Menu.buildFromTemplate([
     {
       label: "Open RJSP Toolbox",
       click: () => {
         mainWindow?.show();
         mainWindow?.focus();
+      }
+    },
+    {
+      label: statusLabel,
+      enabled: false
+    },
+    { type: "separator" },
+    {
+      label: "Run Scheduled Cleanup Now",
+      click: () => {
+        void performScheduledCleanup("tray-manual");
       }
     },
     {
@@ -1936,6 +2851,48 @@ function setupTray() {
     }
   ]);
   tray.setContextMenu(menu);
+}
+async function performScheduledCleanup(_trigger) {
+  const junkRes = await cleanJunkCategoriesWindows(
+    {
+      paths: ["%TEMP%", "%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue"],
+      useRecycleBin: true
+    },
+    emitProgress
+  );
+  const ramRes = await trimStandbyMemoryWindows();
+  const report = {
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    cleanedBytes: junkRes.cleanedBytes,
+    filesRemoved: junkRes.filesRemoved,
+    skippedLockedCount: junkRes.skippedLockedCount,
+    trimmedMb: ramRes.trimmedMb
+  };
+  lastScheduledReport = report;
+  updateTrayMenu();
+  if (tray) {
+    tray.setToolTip(
+      `RJSP Toolbox \xB7 Last clean ${formatTrayBytes(report.cleanedBytes)} \xB7 ${report.trimmedMb} MB RAM`
+    );
+  }
+  if (import_electron.Notification.isSupported()) {
+    new import_electron.Notification({
+      title: "RJSP Toolbox \xB7 Background Maintenance Complete",
+      body: `Quarantined ${formatTrayBytes(report.cleanedBytes)} (${report.filesRemoved} files) and trimmed ${report.trimmedMb} MB standby RAM.`,
+      icon: resolveIconPath("png")
+    }).show();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("sys:scheduled-cleanup-done", report);
+  }
+}
+function setupTray() {
+  if (tray) return;
+  const pngPath = resolveIconPath("png");
+  const icon = import_electron.nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
+  tray = new import_electron.Tray(icon);
+  tray.setToolTip("RJSP Toolbox \xB7 Automated System Optimizer");
+  updateTrayMenu();
   tray.on("double-click", () => {
     mainWindow?.show();
     mainWindow?.focus();
@@ -2000,6 +2957,13 @@ function createWindow() {
   mainWindow.on("moved", () => {
     if (mainWindow) adaptWindowToCurrentDisplay(mainWindow);
   });
+  mainWindow.on("focus", () => {
+    const now = Date.now();
+    if (now - lastFocusRefreshAt > 2500) {
+      lastFocusRefreshAt = now;
+      void syncInstalledSoftwareIfChanged(false);
+    }
+  });
   mainWindow.on("close", (e) => {
     if (mainWindow) saveWindowBounds(mainWindow, true);
     if (!isQuitting && minimizeToTrayEnabled) {
@@ -2047,12 +3011,47 @@ if (!gotSingleLock) {
       }
     });
     import_electron.ipcMain.handle("window:is-maximized", () => mainWindow?.isMaximized() ?? false);
-    import_electron.ipcMain.handle("sys:initial-state", async () => getInitialNativeSnapshot());
+    import_electron.ipcMain.handle("sys:initial-state", async () => {
+      const snap = await getInitialNativeSnapshot();
+      if (process.platform === "win32") {
+        void getInstalledSoftwareFingerprintWindows().then((fp) => {
+          if (fp) lastSoftwareFingerprint = fp;
+        });
+      }
+      return snap;
+    });
+    import_electron.ipcMain.handle("sys:refresh-installed-software", async () => {
+      const snap = await scanInstalledSoftwareSnapshotWindows();
+      if (process.platform === "win32") {
+        const fp = await getInstalledSoftwareFingerprintWindows();
+        if (fp) lastSoftwareFingerprint = fp;
+      }
+      return snap;
+    });
+    import_electron.ipcMain.handle("sys:relaunch-admin", async () => {
+      import_electron.app.releaseSingleInstanceLock();
+      const res = await relaunchAsAdminWindows(import_electron.app.getAppPath());
+      if (res.ok) {
+        isQuitting = true;
+        setTimeout(() => import_electron.app.quit(), 150);
+      } else {
+        import_electron.app.requestSingleInstanceLock();
+      }
+      return res;
+    });
     import_electron.ipcMain.handle("sys:live-telemetry", async () => collectLiveTelemetry());
+    if (softwareWatchTimer) clearInterval(softwareWatchTimer);
+    softwareWatchTimer = setInterval(() => {
+      if (process.platform === "win32" && mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+        void syncInstalledSoftwareIfChanged(false);
+      }
+    }, 5e3);
     import_electron.ipcMain.handle(
       "sys:sync-tray-schedule",
       async (_ev, opts) => {
         minimizeToTrayEnabled = opts.minimizeToTray;
+        scheduledCadenceLabel = opts.scheduledCleanup === "6h" ? "Every 6h" : opts.scheduledCleanup === "daily" ? "Daily" : "Manual";
+        updateTrayMenu();
         await syncWindowsLoginStartup(opts.launchAtStartupMinimized);
         if (scheduledTimer) {
           clearInterval(scheduledTimer);
@@ -2060,16 +3059,17 @@ if (!gotSingleLock) {
         }
         const cadenceMs = opts.scheduledCleanup === "6h" ? 6 * 3600 * 1e3 : opts.scheduledCleanup === "daily" ? 24 * 3600 * 1e3 : 0;
         if (cadenceMs > 0) {
-          scheduledTimer = setInterval(async () => {
-            await quarantinePathsWindows(["%TEMP%"], true);
-            await trimStandbyMemoryWindows();
-            mainWindow?.webContents.send("sys:scheduled-cleanup-done", (/* @__PURE__ */ new Date()).toISOString());
+          scheduledTimer = setInterval(() => {
+            void performScheduledCleanup("timer");
           }, cadenceMs);
         }
       }
     );
     import_electron.ipcMain.handle("sys:run-full-optimize", async (_ev, opts) => {
-      await quarantinePathsWindows(["%TEMP%"], opts.useRecycleBin);
+      await cleanJunkCategoriesWindows(
+        { paths: ["%TEMP%"], useRecycleBin: opts.useRecycleBin },
+        emitProgress
+      );
       await trimStandbyMemoryWindows();
     });
     import_electron.ipcMain.handle("sys:trim-memory", async () => trimStandbyMemoryWindows());
@@ -2084,10 +3084,10 @@ if (!gotSingleLock) {
     );
     import_electron.ipcMain.handle(
       "sys:clean-junk",
-      async (_ev, opts) => quarantinePathsWindows(opts.paths, opts.useRecycleBin)
+      async (_ev, opts) => cleanJunkCategoriesWindows(opts, emitProgress)
     );
     import_electron.ipcMain.handle("sys:rescan-junk", async () => scanLiveJunkCategories());
-    import_electron.ipcMain.handle("sys:scan-registry", async () => scanRegistryIssuesWindows());
+    import_electron.ipcMain.handle("sys:scan-registry", async () => scanRegistryIssuesWindows(emitProgress));
     import_electron.ipcMain.handle(
       "sys:clean-registry",
       async (_ev, opts) => cleanRegistryIssuesWindows(opts)
@@ -2112,6 +3112,10 @@ if (!gotSingleLock) {
       "sys:remove-appx",
       async (_ev, packageFullName) => removeAppxPackageWindows(packageFullName)
     );
+    import_electron.ipcMain.handle(
+      "sys:scan-program-leftovers",
+      async (_ev, program) => scanProgramLeftoversWindows(program)
+    );
     import_electron.ipcMain.handle("sys:uninstall-program", async (_ev, opts) => uninstallProgramWindows(opts));
     import_electron.ipcMain.handle(
       "sys:restore-backup",
@@ -2129,7 +3133,7 @@ if (!gotSingleLock) {
     );
     import_electron.ipcMain.handle(
       "sys:run-repair-task",
-      async (_ev, taskId) => runRepairTaskWindows(taskId)
+      async (_ev, taskId) => runRepairTaskWindows(taskId, emitProgress)
     );
     import_electron.ipcMain.handle("sys:hardware-specs", async () => getHardwareSpecsWindows());
     import_electron.ipcMain.handle("sys:services-tasks", async () => getServicesAndTasksWindows());
@@ -2179,6 +3183,10 @@ if (!gotSingleLock) {
   import_electron.app.on("before-quit", () => {
     isQuitting = true;
     if (scheduledTimer) clearInterval(scheduledTimer);
+    if (softwareWatchTimer) {
+      clearInterval(softwareWatchTimer);
+      softwareWatchTimer = null;
+    }
   });
   import_electron.app.on("window-all-closed", () => {
     if (process.platform !== "darwin" && !minimizeToTrayEnabled) {

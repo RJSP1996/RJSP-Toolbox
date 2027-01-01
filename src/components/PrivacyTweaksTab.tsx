@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Zap,
   ShieldCheck,
   PackageX,
@@ -7,6 +8,7 @@ import {
   Search,
   Lock,
   Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { formatBytes } from '../core/engine';
 import type {
@@ -14,16 +16,22 @@ import type {
   PowerPlanId,
   PowerPlanOption,
   PrivacyTweak,
+  PrivacyTweakApplyResult,
 } from '../core/types';
 
 interface PrivacyTweaksTabProps {
   powerPlans: PowerPlanOption[];
   privacyTweaks: PrivacyTweak[];
   appxPackages: AppxPackageItem[];
-  onSwitchPowerPlan: (planId: PowerPlanId) => void;
-  onTogglePrivacyTweak: (tweakId: string) => void;
-  onOptimizeRecommendedTweaks: () => { appliedCount: number };
+  onSwitchPowerPlan: (planId: PowerPlanId) => Promise<boolean> | void;
+  onTogglePrivacyTweak: (tweakId: string) => Promise<PrivacyTweakApplyResult | void>;
+  onOptimizeRecommendedTweaks: () => Promise<{
+    appliedCount: number;
+    failedCount?: number;
+    error?: string;
+  }>;
   onRemoveAppxPackage: (appxId: string) => AppxPackageItem | null;
+  onRefreshAppx?: () => Promise<void>;
 }
 
 export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
@@ -34,10 +42,17 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
   onTogglePrivacyTweak,
   onOptimizeRecommendedTweaks,
   onRemoveAppxPackage,
+  onRefreshAppx,
 }) => {
   const [appxQuery, setAppxQuery] = useState('');
   const [removingAppxId, setRemovingAppxId] = useState<string | null>(null);
-  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [isApplyingAll, setIsApplyingAll] = useState(false);
+  const [isRefreshingAppx, setIsRefreshingAppx] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<{
+    type: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
 
   const enabledTweaksCount = useMemo(
     () => privacyTweaks.filter((t) => t.enabled).length,
@@ -54,14 +69,50 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
     );
   }, [appxPackages, appxQuery]);
 
-  const handleApplyRecommended = () => {
-    const res = onOptimizeRecommendedTweaks();
-    if (res.appliedCount > 0) {
-      setStatusBanner(
-        `Applied ${res.appliedCount} recommended Windows Privacy & Service optimizations with rollback backups.`
-      );
-    } else {
-      setStatusBanner('All recommended privacy and telemetry tweaks are already active.');
+  const handleApplyRecommended = async () => {
+    if (isApplyingAll) return;
+    setIsApplyingAll(true);
+    try {
+      const res = await onOptimizeRecommendedTweaks();
+      if ((res.failedCount ?? 0) > 0) {
+        setStatusBanner({
+          type: 'warn',
+          text: `Applied ${res.appliedCount} tweak(s), but ${res.failedCount} could not be applied cleanly (${res.error ?? 'Run as Administrator'}).`,
+        });
+      } else if (res.appliedCount > 0) {
+        setStatusBanner({
+          type: 'ok',
+          text: `Verified & applied ${res.appliedCount} recommended Windows Privacy & Service optimizations with rollback backups.`,
+        });
+      } else {
+        setStatusBanner({
+          type: 'ok',
+          text: 'All recommended privacy and telemetry tweaks are already active.',
+        });
+      }
+    } finally {
+      setIsApplyingAll(false);
+    }
+  };
+
+  const handleToggleTweak = async (tweak: PrivacyTweak) => {
+    if (togglingId) return;
+    setTogglingId(tweak.id);
+    try {
+      const res = await onTogglePrivacyTweak(tweak.id);
+      if (res && !res.ok) {
+        setStatusBanner({
+          type: 'warn',
+          text: `${tweak.name}: ${res.error ?? 'Windows blocked this setting update.'}`,
+        });
+      } else if (res && res.ok) {
+        setStatusBanner({
+          type: 'ok',
+          text: `${tweak.name} verified ${res.verifiedEnabled ? 'enabled' : 'reverted'} in Windows.`,
+        });
+      }
+    } finally {
+      setTogglingId(null);
     }
   };
 
@@ -72,9 +123,10 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
       const removed = onRemoveAppxPackage(pkg.id);
       setRemovingAppxId(null);
       if (removed) {
-        setStatusBanner(
-          `Removed Appx package ${removed.name} and reclaimed ${formatBytes(removed.sizeBytes)}.`
-        );
+        setStatusBanner({
+          type: 'ok',
+          text: `Removed Appx package ${removed.name} and reclaimed ${formatBytes(removed.sizeBytes)}.`,
+        });
       }
     }, 260);
   };
@@ -109,22 +161,35 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
 
         <button
           type="button"
-          onClick={handleApplyRecommended}
-          className="btn-press flex h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap shrink-0"
+          disabled={isApplyingAll}
+          onClick={() => void handleApplyRecommended()}
+          className="btn-press flex h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-60 whitespace-nowrap shrink-0"
         >
-          <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-          <span>Apply Recommended Privacy Tweaks</span>
+          {isApplyingAll ? (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+          )}
+          <span>{isApplyingAll ? 'Applying...' : 'Apply Recommended Privacy Tweaks'}</span>
         </button>
       </section>
 
       {statusBanner && (
         <div
-          className="flex items-center justify-between gap-3 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-4 py-2.5 text-xs text-[#A7F3D0]"
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
+            statusBanner.type === 'warn'
+              ? 'border-[#543E27] bg-[#241D15] text-[#FDE68A]'
+              : 'border-[#2F3B36] bg-[#1C2622] text-[#A7F3D0]'
+          }`}
           aria-live="polite"
         >
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
-            <span>{statusBanner}</span>
+            {statusBanner.type === 'warn' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+            )}
+            <span>{statusBanner.text}</span>
           </div>
           <button
             type="button"
@@ -149,9 +214,13 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
               key={plan.id}
               type="button"
               aria-pressed={plan.active}
-              onClick={() => {
-                onSwitchPowerPlan(plan.id);
-                setStatusBanner(`Activated Windows Power Plan: ${plan.name}.`);
+              onClick={async () => {
+                const ok = await onSwitchPowerPlan(plan.id);
+                setStatusBanner(
+                  ok === false
+                    ? { type: 'warn', text: `Could not switch Windows Power Plan to ${plan.name}.` }
+                    : { type: 'ok', text: `Activated Windows Power Plan: ${plan.name}.` }
+                );
               }}
               className={`btn-press flex flex-col items-start justify-between rounded-xl border p-4 text-left ${
                 plan.active
@@ -199,10 +268,11 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
               <button
                 type="button"
                 role="switch"
+                disabled={togglingId === tweak.id}
                 aria-checked={tweak.enabled}
                 aria-label={`Toggle ${tweak.name}`}
-                onClick={() => onTogglePrivacyTweak(tweak.id)}
-                className={`btn-press relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] ${
+                onClick={() => void handleToggleTweak(tweak)}
+                className={`btn-press relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] ${
                   tweak.enabled
                     ? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]'
                     : 'border-[#3B3F4A] bg-[#262930]'
@@ -231,19 +301,43 @@ export const PrivacyTweaksTab: React.FC<PrivacyTweaksTabProps> = ({
             </p>
           </div>
 
-          <div className="relative w-full sm:w-64">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#7C8290]"
-              aria-hidden="true"
-            />
-            <input
-              type="search"
-              value={appxQuery}
-              onChange={(e) => setAppxQuery(e.target.value)}
-              placeholder="Filter Appx packages..."
-              aria-label="Filter Appx packages"
-              className="h-8 w-full rounded-lg border border-[#2E3138] bg-[#1C1E22] pl-8 pr-3 text-xs text-[#F3F4F6] placeholder-[#6E7480] focus:border-[var(--accent-primary)] focus:outline-none"
-            />
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="relative flex-1 sm:w-64">
+              <Search
+                className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[#7C8290]"
+                aria-hidden="true"
+              />
+              <input
+                type="search"
+                value={appxQuery}
+                onChange={(e) => setAppxQuery(e.target.value)}
+                placeholder="Filter Appx packages..."
+                aria-label="Filter Appx packages"
+                className="h-8 w-full rounded-lg border border-[#2E3138] bg-[#1C1E22] pl-8 pr-3 text-xs text-[#F3F4F6] placeholder-[#6E7480] focus:border-[var(--accent-primary)] focus:outline-none"
+              />
+            </div>
+            {onRefreshAppx && (
+              <button
+                type="button"
+                disabled={isRefreshingAppx || removingAppxId !== null}
+                onClick={async () => {
+                  setIsRefreshingAppx(true);
+                  try {
+                    await onRefreshAppx();
+                  } finally {
+                    setIsRefreshingAppx(false);
+                  }
+                }}
+                aria-label="Refresh Appx packages list"
+                className="btn-press inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#343842] bg-[#262930] px-2.5 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:opacity-50 whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${isRefreshingAppx ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>Refresh</span>
+              </button>
+            )}
           </div>
         </div>
 

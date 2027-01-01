@@ -93,6 +93,55 @@ export interface JunkCategory {
   safeAutoClean: boolean;
 }
 
+export interface JunkCleanResult {
+  mode: 'native' | 'preview';
+  cleanedBytes: number;
+  filesRemoved: number;
+  skippedLockedCount: number;
+  updatedCategories?: JunkCategory[];
+  error?: string;
+}
+
+export interface PrivacyTweakApplyResult {
+  ok: boolean;
+  tweakId: string;
+  verifiedEnabled: boolean;
+  error?: string;
+}
+
+export interface ActionResult {
+  ok: boolean;
+  error?: string;
+  output?: string;
+}
+
+export interface OperationProgressEvent {
+  operation:
+    | 'optimize'
+    | 'repair'
+    | 'scan-junk'
+    | 'clean-junk'
+    | 'junk-clean'
+    | 'scan-registry'
+    | 'registry-scan'
+    | 'registry-clean'
+    | 'scan-storage';
+  percent: number;
+  message: string;
+  taskId?: string;
+  logLine?: string;
+  line?: string;
+  done?: boolean;
+}
+
+export interface ScheduledTrayReport {
+  timestamp: string;
+  cleanedBytes: number;
+  filesRemoved: number;
+  skippedLockedCount: number;
+  trimmedMb: number;
+}
+
 export interface ProgramLeftover {
   id: string;
   path: string;
@@ -108,6 +157,7 @@ export interface InstalledProgram {
   sizeBytes: number;
   installDate: string;
   uninstallString?: string;
+  installLocation?: string;
   leftovers: ProgramLeftover[];
 }
 
@@ -176,6 +226,8 @@ export interface OptimizationSummary {
 }
 
 export interface UninstallResult {
+  ok?: boolean;
+  error?: string;
   programName: string;
   reclaimedBytes: number;
   purgedLeftovers: number;
@@ -209,6 +261,7 @@ export interface AppSettings {
   duplicateScanFolders: string[];
   ignoredStartupIds: string[];
   ignoredJunkCategoryIds: string[];
+  ignoredRegistryKeys: string[];
   ignoredPathPatterns: string[];
 }
 
@@ -427,6 +480,7 @@ export type RegistryIssueCategory =
   | 'Software Paths'
   | 'Shared DLLs'
   | 'File Associations'
+  | 'COM & Extensions'
   | 'MRU & History';
 
 export type RegistryIssueRisk = 'Safe' | 'Moderate';

@@ -339,13 +339,39 @@ export const WingetManagerTab: React.FC<WingetManagerTabProps> = ({
       {consoleLog && (
         <section
           aria-label="Winget execution log"
-          className="rounded-xl border border-[#2E3138] bg-[#141619] p-4"
+          className={`rounded-xl border p-4 ${
+            /failed|error|denied|not recognized|cannot find|elevation/i.test(consoleLog)
+              ? 'border-[#523D22] bg-[#1F1A14]'
+              : 'border-[#2E3138] bg-[#141619]'
+          }`}
         >
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#D1D5DB]">
-            <Terminal className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
-            <span>Winget Output</span>
+          <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#D1D5DB]">
+            <div className="flex items-center gap-2">
+              <Terminal
+                className={`h-3.5 w-3.5 ${
+                  /failed|error|denied|not recognized|cannot find|elevation/i.test(consoleLog)
+                    ? 'text-[#FBBF24]'
+                    : 'text-[var(--accent-text)]'
+                }`}
+                aria-hidden="true"
+              />
+              <span>Winget Output</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConsoleLog(null)}
+              className="text-[11px] font-normal text-[#888E9B] hover:text-white"
+            >
+              Clear
+            </button>
           </div>
-          <pre className="mt-2 whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[#9BA1AE]">
+          <pre
+            className={`mt-2 whitespace-pre-wrap font-mono text-[11px] leading-relaxed ${
+              /failed|error|denied|not recognized|cannot find|elevation/i.test(consoleLog)
+                ? 'text-[#FDE68A]'
+                : 'text-[#9BA1AE]'
+            }`}
+          >
             {consoleLog}
           </pre>
         </section>

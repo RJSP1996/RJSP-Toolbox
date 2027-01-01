@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   CheckCircle2,
   Copy,
   Download,
@@ -25,6 +26,7 @@ import {
   type PingResult,
   type SpeedTestResult,
 } from '../core/network';
+import type { ActionResult } from '../core/types';
 import { SparklineChart } from './SparklineChart';
 
 interface NetworkToolkitTabProps {
@@ -33,9 +35,9 @@ interface NetworkToolkitTabProps {
   netDownMbps?: number;
   netUpMbps?: number;
   adapterName?: string;
-  onSelectDnsProvider: (provider: DnsProvider) => void;
-  onFlushDns: () => void;
-  onResetNetworkStack: () => void;
+  onSelectDnsProvider: (provider: DnsProvider) => Promise<ActionResult>;
+  onFlushDns: () => Promise<ActionResult>;
+  onResetNetworkStack: () => Promise<ActionResult>;
   onRunPingSweep?: (activeDnsHost: string) => Promise<PingResult[] | null>;
 }
 
@@ -54,10 +56,11 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
     runSimulatedPingBatch(activeDnsProviderId, false)
   );
   const [isPinging, setIsPinging] = useState(false);
+  const [isApplyingDns, setIsApplyingDns] = useState(false);
   const [isFlushing, setIsFlushing] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
   const [dnsFlushed, setDnsFlushed] = useState(false);
-  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [statusBanner, setStatusBanner] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
   const [showScript, setShowScript] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
 
@@ -110,9 +113,10 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
           setIsPinging(false);
           const activeTarget = liveResults.find((r) => r.targetId === 'dns-active');
           if (activeTarget) {
-            setStatusBanner(
-              `Live PowerShell ping sweep completed · Active DNS (${activeTarget.host}) averaged ${activeTarget.avgMs.toFixed(1)} ms (${activeTarget.jitterMs.toFixed(1)} ms jitter).`
-            );
+            setStatusBanner({
+              tone: 'ok',
+              text: `Live PowerShell ping sweep completed · Active DNS (${activeTarget.host}) averaged ${activeTarget.avgMs.toFixed(1)} ms (${activeTarget.jitterMs.toFixed(1)} ms jitter).`,
+            });
           }
           return;
         }
@@ -127,46 +131,77 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
       setIsPinging(false);
       const activeTarget = next.find((r) => r.targetId === 'dns-active');
       if (activeTarget) {
-        setStatusBanner(
-          `Latency sweep completed · Active DNS (${activeTarget.host}) averaged ${activeTarget.avgMs.toFixed(1)} ms (${activeTarget.jitterMs.toFixed(1)} ms jitter).`
-        );
+        setStatusBanner({
+          tone: 'ok',
+          text: `Latency sweep completed · Active DNS (${activeTarget.host}) averaged ${activeTarget.avgMs.toFixed(1)} ms (${activeTarget.jitterMs.toFixed(1)} ms jitter).`,
+        });
       }
     }, 340);
   };
 
-  const handleSelectDns = (provider: DnsProvider) => {
-    onSelectDnsProvider(provider);
-    setDnsFlushed(true);
-    setStatusBanner(
-      provider.id === 'isp-dhcp'
-        ? 'Restored automatic DHCP DNS assignment and flushed resolver cache.'
-        : `Switched DNS resolver to ${provider.name} (${provider.primary} / ${provider.secondary}) and flushed cache.`
-    );
-    handleRunPingTest(true, provider.id);
+  const handleSelectDns = async (provider: DnsProvider) => {
+    if (isApplyingDns) return;
+    setIsApplyingDns(true);
+    try {
+      const res = await onSelectDnsProvider(provider);
+      if (!res.ok) {
+        setStatusBanner({
+          tone: 'warn',
+          text: res.error || `Failed to switch DNS resolver to ${provider.name}.`,
+        });
+        return;
+      }
+      setDnsFlushed(true);
+      setStatusBanner({
+        tone: 'ok',
+        text:
+          provider.id === 'isp-dhcp'
+            ? 'Restored automatic DHCP DNS assignment and flushed resolver cache.'
+            : `Switched DNS resolver to ${provider.name} (${provider.primary} / ${provider.secondary}) and flushed cache.`,
+      });
+      void handleRunPingTest(true, provider.id);
+    } finally {
+      setIsApplyingDns(false);
+    }
   };
 
-  const handleFlush = () => {
+  const handleFlush = async () => {
     if (isFlushing) return;
     setIsFlushing(true);
-    window.setTimeout(() => {
-      onFlushDns();
+    try {
+      const res = await onFlushDns();
+      if (!res.ok) {
+        setStatusBanner({
+          tone: 'warn',
+          text: res.error || 'Failed to flush Windows DNS resolver cache.',
+        });
+        return;
+      }
       setDnsFlushed(true);
+      setStatusBanner({
+        tone: 'ok',
+        text: 'Flushed Windows DNS resolver cache (ipconfig /flushdns) and refreshed latencies.',
+      });
+      void handleRunPingTest(true, activeDnsProviderId);
+    } finally {
       setIsFlushing(false);
-      setPingResults(runSimulatedPingBatch(activeDnsProviderId, true, new Date().toISOString()));
-      setStatusBanner('Flushed Windows DNS resolver cache (ipconfig /flushdns) and refreshed latencies.');
-    }, 280);
+    }
   };
 
-  const handleResetStack = () => {
+  const handleResetStack = async () => {
     if (isResetting) return;
     setIsResetting(true);
-    window.setTimeout(() => {
-      onResetNetworkStack();
+    try {
+      const res = await onResetNetworkStack();
+      setStatusBanner({
+        tone: res.ok ? 'ok' : 'warn',
+        text: res.ok
+          ? 'Reset Winsock catalog and TCP/IP stack cleanly (reboot recommended to apply all changes).'
+          : res.error || 'Winsock / TCP-IP stack reset failed (Administrator privileges required).',
+      });
+    } finally {
       setIsResetting(false);
-      setStatusBanner(
-        'Reset Winsock catalog and TCP/IP stack queued cleanly (reboot recommended on native Windows).'
-      );
-    }, 380);
+    }
   };
 
   const handleRunSpeedTest = () => {
@@ -213,9 +248,10 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
       setSpeedProgress(100);
       setLiveSpeedMbps(targetDown);
       setIsTestingSpeed(false);
-      setStatusBanner(
-        `Speed test complete · ${targetDown.toFixed(1)} Mbps down / ${targetUp.toFixed(1)} Mbps up · ${targetPing.toFixed(1)} ms ping.`
-      );
+      setStatusBanner({
+        tone: 'ok',
+        text: `Speed test complete · ${targetDown.toFixed(1)} Mbps down / ${targetUp.toFixed(1)} Mbps up · ${targetPing.toFixed(1)} ms ping.`,
+      });
     }, 1150);
   };
 
@@ -300,17 +336,25 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
 
       {statusBanner && (
         <div
-          className="flex items-center justify-between gap-3 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-4 py-2.5 text-xs text-[#A7F3D0]"
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
+            statusBanner.tone === 'warn'
+              ? 'border-[#523D22] bg-[#271F14] text-[#FDE68A]'
+              : 'border-[#2F3B36] bg-[#1C2622] text-[#A7F3D0]'
+          }`}
           aria-live="polite"
         >
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
-            <span>{statusBanner}</span>
+            {statusBanner.tone === 'warn' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+            )}
+            <span>{statusBanner.text}</span>
           </div>
           <button
             type="button"
             onClick={() => setStatusBanner(null)}
-            className="text-xs text-[#88A89A] hover:text-white"
+            className="text-xs opacity-75 hover:opacity-100"
           >
             Dismiss
           </button>
@@ -471,16 +515,16 @@ export const NetworkToolkitTab: React.FC<NetworkToolkitTabProps> = ({
                   </span>
                   <button
                     type="button"
-                    disabled={active}
-                    onClick={() => handleSelectDns(provider)}
+                    disabled={active || isApplyingDns}
+                    onClick={() => void handleSelectDns(provider)}
                     className={`btn-press inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-xs font-medium whitespace-nowrap ${
                       active
                         ? 'border border-[#2F3B36] bg-[#1C2622] text-[#34D399]'
-                        : 'border border-[#343842] bg-[#262930] text-[#E5E7EB] hover:bg-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:text-white'
+                        : 'border border-[#343842] bg-[#262930] text-[#E5E7EB] hover:bg-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:text-white disabled:opacity-50'
                     }`}
                   >
                     {active && <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                    <span>{active ? 'Active' : 'Apply DNS'}</span>
+                    <span>{active ? 'Active' : isApplyingDns ? 'Applying...' : 'Apply DNS'}</span>
                   </button>
                 </div>
               </div>

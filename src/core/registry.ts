@@ -87,6 +87,18 @@ export function createInitialRegistryIssues(): RegistryIssue[] {
       selected: true,
     },
     {
+      id: 'reg-com-sample-1',
+      hive: 'HKCU',
+      registryPath: 'Software\\Classes\\CLSID\\{8B2F1D10-4A12-4A9E-9A11-001122334455}',
+      kind: 'key',
+      category: 'COM & Extensions',
+      risk: 'Safe',
+      title: 'Orphaned Per-User COM InprocServer32 Key',
+      detail: 'CLSID server registration points to a missing DLL from an uninstalled shell extension.',
+      targetPath: 'C:\\Users\\Admin\\AppData\\Local\\OldShellExt\\ShellMenu64.dll',
+      selected: true,
+    },
+    {
       id: 'reg-mru-sample-1',
       hive: 'HKCU',
       registryPath: 'Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU',
@@ -99,6 +111,20 @@ export function createInitialRegistryIssues(): RegistryIssue[] {
       selected: false,
     },
   ];
+}
+
+export function getRegistryIgnoreSignature(issue: Pick<RegistryIssue, 'hive' | 'registryPath' | 'valueName'>): string {
+  const normPath = issue.registryPath.replace(/\//g, '\\').replace(/^\\+|\\+$/g, '');
+  return issue.valueName ? `${issue.hive}\\${normPath}\\${issue.valueName}` : `${issue.hive}\\${normPath}`;
+}
+
+export function filterIgnoredRegistryIssues(
+  issues: RegistryIssue[],
+  ignoredRegistryKeys: string[]
+): RegistryIssue[] {
+  if (!ignoredRegistryKeys || ignoredRegistryKeys.length === 0) return issues;
+  const ignoredSet = new Set(ignoredRegistryKeys.map((k) => k.toLowerCase()));
+  return issues.filter((issue) => !ignoredSet.has(getRegistryIgnoreSignature(issue).toLowerCase()));
 }
 
 export function toggleRegistryIssueSelection(

@@ -1,6 +1,8 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
   ChevronRight,
   Folder,
   FolderTree,
@@ -10,11 +12,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { formatBytes } from '../core/engine';
-import type { StorageNode } from '../core/types';
+import type { ActionResult, StorageNode } from '../core/types';
 
 interface StorageAnalyzerTabProps {
   roots: StorageNode[];
-  onQuarantineNode: (targetPath: string) => void;
+  onQuarantineNode: (targetPath: string) => Promise<ActionResult>;
   onRescanStorage: (rootPath: string) => Promise<void>;
 }
 
@@ -115,6 +117,15 @@ export const StorageAnalyzerTab: React.FC<StorageAnalyzerTabProps> = ({
   const [pathTrail, setPathTrail] = useState<string[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [banner, setBanner] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (roots.length > 0 && !roots.some((r) => r.id === activeRootId)) {
+      setActiveRootId(roots[0].id);
+      setPathTrail([]);
+      setSelectedNodeId(null);
+    }
+  }, [roots, activeRootId]);
 
   const activeRoot = useMemo(
     () => roots.find((r) => r.id === activeRootId) ?? roots[0],
@@ -204,13 +215,13 @@ export const StorageAnalyzerTab: React.FC<StorageAnalyzerTabProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <div className="inline-flex rounded-lg border border-[#2E3138] bg-[#16171A] p-0.5">
+          <div className="inline-flex flex-wrap rounded-lg border border-[#2E3138] bg-[#16171A] p-0.5">
             {roots.map((root) => (
               <button
                 key={root.id}
                 type="button"
                 onClick={() => handleSelectDrive(root.id)}
-                className={`btn-press inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium ${
+                className={`btn-press inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
                   root.id === activeRoot.id
                     ? 'bg-[#282B33] text-[#F3F4F6]'
                     : 'text-[#888E9B] hover:text-[#D1D5DB]'
@@ -233,6 +244,33 @@ export const StorageAnalyzerTab: React.FC<StorageAnalyzerTabProps> = ({
           </button>
         </div>
       </section>
+
+      {banner && (
+        <div
+          role="status"
+          className={`flex items-center justify-between gap-2 rounded-lg border px-4 py-2.5 text-xs ${
+            banner.tone === 'warn'
+              ? 'border-[#523D22] bg-[#271F14] text-[#FDE68A]'
+              : 'border-[#2F3B36] bg-[#1C2622] text-[#A7F3D0]'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {banner.tone === 'warn' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+            )}
+            <span>{banner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-xs opacity-75 hover:opacity-100 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Breadcrumbs + Legend */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#2E3138] bg-[#1C1E22] px-4 py-2.5">
@@ -393,9 +431,21 @@ export const StorageAnalyzerTab: React.FC<StorageAnalyzerTabProps> = ({
                 {inspectedNode.safeToClean ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      onQuarantineNode(inspectedNode.path);
-                      setSelectedNodeId(null);
+                    onClick={async () => {
+                      const targetPath = inspectedNode.path;
+                      const res = await onQuarantineNode(targetPath);
+                      if (res.ok) {
+                        setSelectedNodeId(null);
+                        setBanner({
+                          tone: 'ok',
+                          text: `Quarantined ${targetPath} cleanly.`,
+                        });
+                      } else {
+                        setBanner({
+                          tone: 'warn',
+                          text: res.error || `Could not quarantine ${targetPath}.`,
+                        });
+                      }
                     }}
                     className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#542D30] bg-[#2A191B] px-3 text-xs font-semibold text-[#FCA5A5] hover:bg-[#3A2023]"
                   >

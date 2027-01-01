@@ -5,6 +5,7 @@ import {
   APP_VERSION,
   BUILD_KIT_FILENAME,
   INSTALLER_EXE_FILENAME,
+  PORTABLE_ZIP_FILENAME,
 } from '../core/version';
 import {
   downloadBuildKitArchive,
@@ -117,10 +118,10 @@ export const InstallerDownloadModal: React.FC<InstallerDownloadModalProps> = ({
             <div className="flex items-start gap-2.5 rounded-lg border border-[#2C2F37] bg-[#1A1C20] p-3">
               <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
               <div>
-                <div className="font-medium text-[#E5E7EB]">Automated .EXE Builder</div>
+                <div className="font-medium text-[#E5E7EB]">Installer .EXE &amp; Portable .ZIP</div>
                 <div className="mt-0.5 text-[11px] text-[#888E9B]">
                   Outputs <span className="font-mono text-[#D1D5DB]">{INSTALLER_EXE_FILENAME}</span>{' '}
-                  with Start Menu &amp; Desktop shortcuts.
+                  plus no-install <span className="font-mono text-[#D1D5DB]">{PORTABLE_ZIP_FILENAME}</span>.
                 </div>
               </div>
             </div>
@@ -133,7 +134,7 @@ export const InstallerDownloadModal: React.FC<InstallerDownloadModalProps> = ({
               2. Double-click <span className="font-mono text-[#E5E7EB]">Build-RJSP-Toolbox-Installer.bat</span>.
             </div>
             <div>
-              3. Run <span className="font-mono text-[#34D399]">release\{INSTALLER_EXE_FILENAME}</span> to install natively.
+              3. Run <span className="font-mono text-[#34D399]">release\{INSTALLER_EXE_FILENAME}</span> (or extract <span className="font-mono text-[#E5E7EB]">release\{PORTABLE_ZIP_FILENAME}</span> for portable USB use).
             </div>
           </div>
 

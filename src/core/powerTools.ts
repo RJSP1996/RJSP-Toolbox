@@ -893,6 +893,45 @@ export function applyWingetUpgrades(
   return { packages: next, upgradedCount: upgradedNames.length, upgradedNames };
 }
 
+export function mergeWingetPackages(
+  current: WingetPackageItem[],
+  liveUpdates: WingetPackageItem[]
+): WingetPackageItem[] {
+  const liveByPkgId = new Map<string, WingetPackageItem>();
+  for (const item of liveUpdates) {
+    liveByPkgId.set(item.packageId.toLowerCase(), item);
+  }
+  const seenKeys = new Set<string>();
+  const updatedExisting = current.map((pkg) => {
+    const key = pkg.packageId.toLowerCase();
+    seenKeys.add(key);
+    const live = liveByPkgId.get(key);
+    if (live) {
+      return {
+        ...pkg,
+        installed: true,
+        hasUpdate: true,
+        installedVersion: live.installedVersion,
+        availableVersion: live.availableVersion,
+        description: live.description,
+      };
+    }
+    if (pkg.hasUpdate) {
+      return {
+        ...pkg,
+        installedVersion: pkg.availableVersion,
+        hasUpdate: false,
+        selected: false,
+      };
+    }
+    return pkg;
+  });
+  const newlyFound = liveUpdates.filter(
+    (item) => !seenKeys.has(item.packageId.toLowerCase())
+  );
+  return [...newlyFound, ...updatedExisting];
+}
+
 export function installWingetCatalogPackage(
   packages: WingetPackageItem[],
   idOrPackageId: string

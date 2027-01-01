@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
@@ -35,6 +35,7 @@ export const RepairAndSpecsTab: React.FC<RepairAndSpecsTabProps> = ({
   onRunRepairTask,
 }) => {
   const [runningTaskId, setRunningTaskId] = useState<RepairTaskId | null>(null);
+  const [livePercent, setLivePercent] = useState<number>(0);
   const [consoleLog, setConsoleLog] = useState<{
     taskTitle: string;
     command: string;
@@ -43,9 +44,25 @@ export const RepairAndSpecsTab: React.FC<RepairAndSpecsTabProps> = ({
     lines: string[];
   } | null>(null);
 
+  useEffect(() => {
+    if (!runningTaskId) return;
+    const unsub = window.rjspDesktop?.system.onOperationProgress?.((ev) => {
+      if (ev.operation === 'repair' && (!ev.taskId || ev.taskId === runningTaskId)) {
+        setLivePercent(ev.percent);
+        if (ev.logLine) {
+          setConsoleLog((prev) =>
+            prev ? { ...prev, lines: [...prev.lines, ev.logLine!].slice(-250) } : prev
+          );
+        }
+      }
+    });
+    return () => unsub?.();
+  }, [runningTaskId]);
+
   const handleRunTask = async (task: RepairTaskDefinition) => {
     if (runningTaskId) return;
     setRunningTaskId(task.id);
+    setLivePercent(5);
     setConsoleLog({
       taskTitle: task.title,
       command: task.command,
@@ -56,6 +73,7 @@ export const RepairAndSpecsTab: React.FC<RepairAndSpecsTabProps> = ({
 
     const res = await onRunRepairTask(task.id);
     setRunningTaskId(null);
+    setLivePercent(100);
     setConsoleLog({
       taskTitle: task.title,
       command: task.command,
@@ -298,7 +316,7 @@ export const RepairAndSpecsTab: React.FC<RepairAndSpecsTabProps> = ({
               <Terminal className="h-3.5 w-3.5 text-[var(--accent-text)]" aria-hidden="true" />
               <span className="font-semibold text-[#F3F4F6]">{consoleLog.taskTitle}</span>
               {runningTaskId ? (
-                <span className="text-[#FBBF24]">· Running...</span>
+                <span className="text-[#FBBF24]">· Streaming ({livePercent}%)...</span>
               ) : consoleLog.ok ? (
                 <span className="inline-flex items-center gap-1 text-[#34D399]">
                   <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -319,6 +337,14 @@ export const RepairAndSpecsTab: React.FC<RepairAndSpecsTabProps> = ({
               Clear Output
             </button>
           </div>
+          {runningTaskId && (
+            <div className="h-1 w-full bg-[#1C1E22]">
+              <div
+                className="h-full bg-[var(--accent-primary)] transition-[width] duration-200 ease-out"
+                style={{ width: `${livePercent}%` }}
+              />
+            </div>
+          )}
           <pre className="max-h-60 overflow-y-auto p-4 font-mono text-xs leading-relaxed text-[#CBD5E1] whitespace-pre-wrap">
             {consoleLog.lines.join('\n')}
           </pre>

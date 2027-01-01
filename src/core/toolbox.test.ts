@@ -8,6 +8,8 @@ import {
   calculateSystemHealthScore,
   cleanSelectedJunk,
   formatBytes,
+  mergeInstalledPrograms,
+  mergeStartupItems,
   OPTIMIZATION_PRESETS,
   optimizeRecommendedPrivacyTweaks,
   parseSettingsProfile,
@@ -32,6 +34,7 @@ import {
   extractDryRunTargetsFromScript,
   findStorageNodeByPath,
   installWingetCatalogPackage,
+  mergeWingetPackages,
   optimizeRecommendedServices,
   removeStorageNodeByPath,
   setWindowsServiceStartupType,
@@ -48,7 +51,9 @@ import {
   buildRegistryDryRunDiffs,
   calculateRegistrySummary,
   createInitialRegistryIssues,
+  filterIgnoredRegistryIssues,
   filterRegistryIssues,
+  getRegistryIgnoreSignature,
   selectAllRegistryIssues,
   selectSafeRegistryIssues,
   toggleRegistryIssueSelection,
@@ -509,4 +514,110 @@ test('Registry Cleaner helpers select safely, filter, generate dry-run diffs, an
   assert.equal(calculateRegistrySummary(applied).failedCount, 1);
 });
 
+test('Registry ignore signatures, COM & Extensions category, and deeper Junk categories work end-to-end', () => {
+  const initial = createInitialToolboxState();
+  assert.ok(initial.junkCategories.some((c) => c.id === 'jk-thumb-cache'));
+  assert.ok(initial.junkCategories.some((c) => c.id === 'jk-logs-wer'));
 
+  const issues = createInitialRegistryIssues();
+  const comIssue = issues.find((i) => i.category === 'COM & Extensions');
+  assert.ok(comIssue);
+
+  const sig = getRegistryIgnoreSignature(comIssue!);
+  assert.ok(sig.startsWith('HKCU\\'));
+
+  const filtered = filterIgnoredRegistryIssues(issues, [sig.toUpperCase()]);
+  assert.equal(filtered.length, issues.length - 1);
+  assert.equal(filtered.some((i) => i.id === comIssue!.id), false);
+
+  const settingsWithRegIgnore = {
+    ...initial.settings,
+    ignoredRegistryKeys: [sig],
+  };
+  const json = serializeSettingsProfile(settingsWithRegIgnore, APP_VERSION);
+  const parsed = parseSettingsProfile(json, initial.settings);
+  assert.deepEqual(parsed.ignoredRegistryKeys, [sig]);
+});
+
+test('Expanded GPU shader caches, Defender logs, rescanJunkCategories, and UninstallResult.ok work cleanly', () => {
+  const initial = createInitialToolboxState();
+
+  const shaderCat = initial.junkCategories.find((c) => c.id === 'jk-shader');
+  assert.ok(shaderCat);
+  assert.ok(shaderCat!.paths.some((p) => p.includes('NVIDIA\\DXCache')));
+  assert.ok(shaderCat!.paths.some((p) => p.includes('AMD\\DxCache')));
+  assert.ok(shaderCat!.paths.some((p) => p.includes('Intel\\ShaderCache')));
+
+  const defenderCat = initial.junkCategories.find((c) => c.id === 'jk-defender-logs');
+  assert.ok(defenderCat);
+  assert.ok(defenderCat!.paths.some((p) => p.includes('Windows Defender\\Scans\\History')));
+
+  const cleaned = cleanSelectedJunk(initial.junkCategories);
+  const rescanned = rescanJunkCategories(cleaned.categories);
+  const rescannedDefender = rescanned.find((c) => c.id === 'jk-defender-logs');
+  assert.ok(rescannedDefender && rescannedDefender.sizeBytes > 0);
+
+  const uninstall = removeProgramAndLeftovers(
+    initial.programs,
+    initial.programs[0].id,
+    true,
+    { restorePointCreated: false, registryBackupCreated: true }
+  );
+  assert.equal(uninstall.result?.ok, true);
+});
+
+test('Auto-refresh software merge helpers preserve scanned leftovers, disabled startup items, and Winget catalog state', () => {
+  const initial = createInitialToolboxState();
+
+  // 1. mergeInstalledPrograms adds new apps, drops removed apps, and keeps existing leftovers
+  const firstProg = initial.programs[0];
+  const incomingPrograms = [
+    { ...firstProg, leftovers: [] },
+    {
+      ...firstProg,
+      id: 'prog-newly-installed',
+      name: 'New Studio Tool',
+      publisher: 'Acme Corp',
+      version: '2.1.0',
+      leftovers: [],
+    },
+  ];
+  const mergedProgs = mergeInstalledPrograms(initial.programs, incomingPrograms);
+  assert.equal(mergedProgs.length, 2);
+  assert.equal(mergedProgs[0].leftovers.length, firstProg.leftovers.length);
+  assert.equal(mergedProgs[1].id, 'prog-newly-installed');
+
+  // 2. mergeStartupItems keeps disabled user-toggled items while picking up new active Run entries
+  const disabledStartup = { ...initial.startupItems[0], enabled: false };
+  const activeStartup = { ...initial.startupItems[1], enabled: true };
+  const newStartup = {
+    ...activeStartup,
+    id: 'st-live-added',
+    name: 'Live Tray Helper',
+  };
+  const mergedStartup = mergeStartupItems([disabledStartup, activeStartup], [newStartup]);
+  assert.equal(mergedStartup.some((s) => s.id === 'st-live-added'), true);
+  assert.equal(mergedStartup.some((s) => s.id === disabledStartup.id && !s.enabled), true);
+  assert.equal(mergedStartup.some((s) => s.id === activeStartup.id), false);
+
+  // 3. mergeWingetPackages clears outdated flags missing from live updates and adds newly discovered updates
+  const existingOutdated = initial.wingetPackages.find((p) => p.hasUpdate)!;
+  const newlyFoundUpdate = {
+    id: 'wg-live-new-pkg',
+    packageId: 'Acme.NewLiveApp',
+    name: 'New Live App',
+    publisher: 'Acme',
+    installedVersion: '2.45.0',
+    availableVersion: '2.47.1',
+    installed: true,
+    hasUpdate: true,
+    category: 'Utilities' as const,
+    selected: true,
+    description: 'Newly discovered Winget package update',
+  };
+  const mergedWinget = mergeWingetPackages(initial.wingetPackages, [newlyFoundUpdate]);
+  assert.equal(mergedWinget[0].packageId, 'Acme.NewLiveApp');
+  const clearedOld = mergedWinget.find((p) => p.packageId === existingOutdated.packageId)!;
+  assert.equal(clearedOld.hasUpdate, false);
+  assert.equal(clearedOld.installedVersion, existingOutdated.availableVersion);
+});

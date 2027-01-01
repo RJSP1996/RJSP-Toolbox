@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Trash2,
   RefreshCw,
   CheckCircle2,
@@ -13,7 +14,13 @@ import {
   ShieldOff,
 } from 'lucide-react';
 import { calculateJunkSummary, formatBytes } from '../core/engine';
-import type { InstalledProgram, JunkCategory, ScannedFileItem, TabId } from '../core/types';
+import type {
+  InstalledProgram,
+  JunkCategory,
+  JunkCleanResult,
+  ScannedFileItem,
+  TabId,
+} from '../core/types';
 import { DiskUsageBreakdown } from './DiskUsageBreakdown';
 
 interface JunkCleanerTabProps {
@@ -30,8 +37,8 @@ interface JunkCleanerTabProps {
   onToggleCategory: (id: string) => void;
   onToggleIgnoreJunkCategory: (id: string) => void;
   onSelectSafeDefaults: () => void;
-  onCleanSelected: () => { cleanedBytes: number; filesRemoved: number };
-  onRescan: () => void;
+  onCleanSelected: () => Promise<JunkCleanResult>;
+  onRescan: () => Promise<void> | void;
   onToggleScanFolder: (folder: string) => void;
   onScanLargeAndDuplicates: () => void;
   onQuarantineScannedFile: (fileId: string) => ScannedFileItem | null;
@@ -71,7 +78,20 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
   const [isScanning, setIsScanning] = useState(false);
   const [isCleaning, setIsCleaning] = useState(false);
   const [isDeepScanning, setIsDeepScanning] = useState(false);
-  const [cleanResultBanner, setCleanResultBanner] = useState<string | null>(null);
+  const [cleanProgress, setCleanProgress] = useState<{ percent: number; message: string } | null>(null);
+  const [cleanResultBanner, setCleanResultBanner] = useState<{
+    type: 'ok' | 'warn';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const unsub = window.rjspDesktop?.system.onOperationProgress?.((ev) => {
+      if (ev.operation === 'junk-clean') {
+        setCleanProgress({ percent: ev.percent, message: ev.message });
+      }
+    });
+    return () => unsub?.();
+  }, []);
 
   const ignoredSet = useMemo(() => new Set(ignoredJunkCategoryIds), [ignoredJunkCategoryIds]);
   const summary = useMemo(() => calculateJunkSummary(categories), [categories]);
@@ -96,29 +116,47 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
     [duplicateFiles]
   );
 
-  const handleAutoScan = () => {
+  const handleAutoScan = async () => {
+    if (isScanning || isCleaning) return;
     setIsScanning(true);
     setCleanResultBanner(null);
-    window.setTimeout(() => {
-      onRescan();
+    try {
+      await onRescan();
+    } finally {
       setIsScanning(false);
-    }, 260);
+    }
   };
 
-  const handleAutoClean = () => {
-    if (summary.selectedBytes === 0) return;
+  const handleAutoClean = async () => {
+    if (summary.selectedBytes === 0 || isCleaning || isScanning) return;
     setIsCleaning(true);
-    window.setTimeout(() => {
-      const res = onCleanSelected();
-      setIsCleaning(false);
-      if (res.cleanedBytes > 0) {
-        setCleanResultBanner(
-          quarantineToRecycleBin
-            ? `Silently quarantined ${res.filesRemoved.toLocaleString()} files (${formatBytes(res.cleanedBytes)}) to the Recycle Bin.`
-            : `Silently removed ${res.filesRemoved.toLocaleString()} temporary files and freed ${formatBytes(res.cleanedBytes)}.`
-        );
+    setCleanProgress({ percent: 10, message: 'Preparing selected targets...' });
+    try {
+      const res = await onCleanSelected();
+      if (res.error) {
+        setCleanResultBanner({ type: 'warn', text: res.error });
+      } else if (res.skippedLockedCount > 0) {
+        setCleanResultBanner({
+          type: 'warn',
+          text: `Verified ${formatBytes(res.cleanedBytes)} freed (${res.filesRemoved.toLocaleString()} files). ${res.skippedLockedCount} locked/in-use item(s) could not be deleted while open.`,
+        });
+      } else if (res.cleanedBytes > 0) {
+        setCleanResultBanner({
+          type: 'ok',
+          text: quarantineToRecycleBin
+            ? `Verified ${res.filesRemoved.toLocaleString()} files (${formatBytes(res.cleanedBytes)}) quarantined to Recycle Bin.`
+            : `Verified ${res.filesRemoved.toLocaleString()} temporary files removed (${formatBytes(res.cleanedBytes)} freed).`,
+        });
+      } else {
+        setCleanResultBanner({
+          type: 'warn',
+          text: '0 bytes removed — selected cache files are either empty or locked by running processes.',
+        });
       }
-    }, 320);
+    } finally {
+      setIsCleaning(false);
+      setCleanProgress(null);
+    }
   };
 
   const handleDeepScan = () => {
@@ -126,27 +164,30 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
     window.setTimeout(() => {
       onScanLargeAndDuplicates();
       setIsDeepScanning(false);
-      setCleanResultBanner(
-        `Scanned ${scanFolders.length} folder(s) for SHA-256 duplicates and oversized files.`
-      );
+      setCleanResultBanner({
+        type: 'ok',
+        text: `Scanned ${scanFolders.length} folder(s) for SHA-256 duplicates and oversized files.`,
+      });
     }, 280);
   };
 
   const handleQuarantineFile = (fileId: string) => {
     const res = onQuarantineScannedFile(fileId);
     if (res) {
-      setCleanResultBanner(
-        `Quarantined ${res.name} (${formatBytes(res.sizeBytes)}) to Recycle Bin.`
-      );
+      setCleanResultBanner({
+        type: 'ok',
+        text: `Quarantined ${res.name} (${formatBytes(res.sizeBytes)}) to Recycle Bin.`,
+      });
     }
   };
 
   const handleQuarantineDuplicates = () => {
     const res = onQuarantineAllDuplicates();
     if (res.removedCount > 0) {
-      setCleanResultBanner(
-        `Quarantined ${res.removedCount} duplicate file(s) (${formatBytes(res.freedBytes)}) cleanly.`
-      );
+      setCleanResultBanner({
+        type: 'ok',
+        text: `Quarantined ${res.removedCount} duplicate file(s) (${formatBytes(res.freedBytes)}) cleanly.`,
+      });
     }
   };
 
@@ -189,7 +230,7 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <button
             type="button"
-            onClick={handleAutoScan}
+            onClick={() => void handleAutoScan()}
             disabled={isScanning || isCleaning}
             className="btn-press flex h-10 items-center gap-2 rounded-lg border border-[#343842] bg-[#262930] px-3.5 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:opacity-60 whitespace-nowrap"
           >
@@ -202,7 +243,7 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
 
           <button
             type="button"
-            onClick={handleAutoClean}
+            onClick={() => void handleAutoClean()}
             disabled={isCleaning || isScanning || summary.selectedBytes === 0}
             className="btn-press flex h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
           >
@@ -211,19 +252,45 @@ export const JunkCleanerTab: React.FC<JunkCleanerTabProps> = ({
             ) : (
               <Trash2 className="h-4 w-4" aria-hidden="true" />
             )}
-            <span>{isCleaning ? 'Quarantining...' : 'Clean Selected Junk'}</span>
+            <span>{isCleaning ? 'Cleaning & Verifying...' : 'Clean Selected Junk'}</span>
           </button>
         </div>
       </section>
 
+      {isCleaning && cleanProgress && (
+        <div
+          className="space-y-1.5 rounded-xl border border-[#2E3138] bg-[#1C1E22] px-4 py-3 text-xs"
+          aria-live="polite"
+        >
+          <div className="flex items-center justify-between text-[#9BA1AE]">
+            <span>{cleanProgress.message}</span>
+            <span className="font-mono tabular-nums text-[#F3F4F6]">{cleanProgress.percent}%</span>
+          </div>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#141619]">
+            <div
+              className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-150 ease-out"
+              style={{ width: `${cleanProgress.percent}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {cleanResultBanner && (
         <div
-          className="flex items-center justify-between gap-3 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-4 py-2.5 text-xs text-[#A7F3D0]"
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
+            cleanResultBanner.type === 'warn'
+              ? 'border-[#543E27] bg-[#241D15] text-[#FDE68A]'
+              : 'border-[#2F3B36] bg-[#1C2622] text-[#A7F3D0]'
+          }`}
           aria-live="polite"
         >
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
-            <span>{cleanResultBanner}</span>
+            {cleanResultBanner.type === 'warn' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+            )}
+            <span>{cleanResultBanner.text}</span>
           </div>
           <button
             type="button"

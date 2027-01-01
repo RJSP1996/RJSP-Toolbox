@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CalendarClock,
   CheckCircle2,
   Cpu,
@@ -12,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  ActionResult,
   ScheduledTaskItem,
   ServiceStartupType,
   WindowsServiceItem,
@@ -20,12 +22,12 @@ import type {
 interface ServicesAndTasksTabProps {
   services: WindowsServiceItem[];
   scheduledTasks: ScheduledTaskItem[];
-  onToggleServiceStatus: (serviceId: string) => void;
-  onChangeServiceStartup: (serviceId: string, startupType: ServiceStartupType) => void;
+  onToggleServiceStatus: (serviceId: string) => Promise<ActionResult>;
+  onChangeServiceStartup: (serviceId: string, startupType: ServiceStartupType) => Promise<ActionResult>;
   onPreviewTuneServices: () => void;
-  onTuneRecommendedServices: () => void;
-  onToggleScheduledTask: (taskId: string) => void;
-  onRefreshServicesAndTasks: () => void;
+  onTuneRecommendedServices: () => Promise<ActionResult>;
+  onToggleScheduledTask: (taskId: string) => Promise<ActionResult>;
+  onRefreshServicesAndTasks: () => Promise<void> | void;
 }
 
 export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
@@ -41,7 +43,8 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
   const [section, setSection] = useState<'services' | 'tasks'>('services');
   const [query, setQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
-  const [banner, setBanner] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [banner, setBanner] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
 
   const runningCount = useMemo(
     () => services.filter((s) => s.status === 'Running').length,
@@ -121,19 +124,28 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => {
-              onRefreshServicesAndTasks();
-              setBanner('Refreshed Windows Service Control Manager and Task Scheduler state.');
+            disabled={busyId !== null}
+            onClick={async () => {
+              setBusyId('refresh');
+              try {
+                await onRefreshServicesAndTasks();
+                setBanner({
+                  tone: 'ok',
+                  text: 'Refreshed Windows Service Control Manager and Task Scheduler state.',
+                });
+              } finally {
+                setBusyId(null);
+              }
             }}
-            className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] whitespace-nowrap"
+            className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:opacity-50 whitespace-nowrap"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <RefreshCw className={`h-3.5 w-3.5 ${busyId === 'refresh' ? 'animate-spin' : ''}`} aria-hidden="true" />
             <span>Refresh</span>
           </button>
 
           <button
             type="button"
-            disabled={tunableCount === 0}
+            disabled={tunableCount === 0 || busyId !== null}
             onClick={onPreviewTuneServices}
             className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:opacity-50 whitespace-nowrap"
           >
@@ -143,10 +155,20 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
 
           <button
             type="button"
-            disabled={tunableCount === 0}
-            onClick={() => {
-              onTuneRecommendedServices();
-              setBanner('Tuned safe background services and recorded a service rollback snapshot.');
+            disabled={tunableCount === 0 || busyId !== null}
+            onClick={async () => {
+              setBusyId('tune');
+              try {
+                const res = await onTuneRecommendedServices();
+                setBanner({
+                  tone: res.ok ? 'ok' : 'warn',
+                  text: res.ok
+                    ? res.output || 'Tuned safe background services and recorded a service rollback snapshot.'
+                    : res.error || 'Could not update Windows services (Administrator privileges may be required).',
+                });
+              } finally {
+                setBusyId(null);
+              }
             }}
             className="btn-press inline-flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 whitespace-nowrap"
           >
@@ -159,10 +181,27 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
       {banner && (
         <div
           role="status"
-          className="flex items-center gap-2 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-4 py-2.5 text-xs text-[#A7F3D0]"
+          className={`flex items-center justify-between gap-2 rounded-lg border px-4 py-2.5 text-xs ${
+            banner.tone === 'warn'
+              ? 'border-[#523D22] bg-[#271F14] text-[#FDE68A]'
+              : 'border-[#2F3B36] bg-[#1C2622] text-[#A7F3D0]'
+          }`}
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
-          <span>{banner}</span>
+          <div className="flex items-center gap-2">
+            {banner.tone === 'warn' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+            )}
+            <span>{banner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-xs opacity-75 hover:opacity-100 shrink-0"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -290,10 +329,22 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
                   <select
                     aria-label={`Startup type for ${svc.displayName}`}
                     value={svc.startupType}
-                    disabled={isProtected}
-                    onChange={(e) =>
-                      onChangeServiceStartup(svc.id, e.target.value as ServiceStartupType)
-                    }
+                    disabled={isProtected || busyId === svc.id}
+                    onChange={async (e) => {
+                      const nextType = e.target.value as ServiceStartupType;
+                      setBusyId(svc.id);
+                      try {
+                        const res = await onChangeServiceStartup(svc.id, nextType);
+                        setBanner({
+                          tone: res.ok ? 'ok' : 'warn',
+                          text: res.ok
+                            ? `Updated ${svc.displayName} startup type to ${nextType}.`
+                            : res.error || `Failed to change startup type for ${svc.displayName}.`,
+                        });
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
                     className="h-8 rounded-md border border-[#343842] bg-[#262930] px-2 text-xs text-[#E5E7EB] focus:border-[var(--accent-primary)] focus:outline-none disabled:opacity-50"
                   >
                     <option value="Automatic">Automatic</option>
@@ -303,8 +354,21 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={isProtected || svc.startupType === 'Disabled'}
-                    onClick={() => onToggleServiceStatus(svc.id)}
+                    disabled={isProtected || svc.startupType === 'Disabled' || busyId === svc.id}
+                    onClick={async () => {
+                      setBusyId(svc.id);
+                      try {
+                        const res = await onToggleServiceStatus(svc.id);
+                        setBanner({
+                          tone: res.ok ? 'ok' : 'warn',
+                          text: res.ok
+                            ? `${running ? 'Stopped' : 'Started'} ${svc.displayName}.`
+                            : res.error || `Unable to ${running ? 'stop' : 'start'} ${svc.displayName}.`,
+                        });
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
                     className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-2.5 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
                   >
                     {running ? (
@@ -380,8 +444,21 @@ export const ServicesAndTasksTab: React.FC<ServicesAndTasksTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={!task.safeToDisable}
-                    onClick={() => onToggleScheduledTask(task.id)}
+                    disabled={!task.safeToDisable || busyId === task.id}
+                    onClick={async () => {
+                      setBusyId(task.id);
+                      try {
+                        const res = await onToggleScheduledTask(task.id);
+                        setBanner({
+                          tone: res.ok ? 'ok' : 'warn',
+                          text: res.ok
+                            ? `${disabled ? 'Enabled' : 'Disabled'} scheduled task ${task.name}.`
+                            : res.error || `Unable to update scheduled task ${task.name}.`,
+                        });
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
                     className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap"
                   >
                     <span>{disabled ? 'Enable Task' : 'Disable Task'}</span>

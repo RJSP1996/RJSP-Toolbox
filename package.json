@@ -1,7 +1,7 @@
 {
   "name": "rjsp-toolbox",
   "private": true,
-  "version": "1.7.2",
+  "version": "1.9.0",
   "author": "RJSP Software",
   "description": "Automated Windows system optimizer, live performance monitor, startup manager, junk & duplicate cleaner, privacy & bloatware manager, and program uninstaller.",
   "main": "dist-electron/main.js",

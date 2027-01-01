@@ -17,12 +17,27 @@ const api: DesktopBridgeApi = {
   },
   system: {
     getInitialState: () => ipcRenderer.invoke('sys:initial-state'),
+    refreshInstalledSoftware: () => ipcRenderer.invoke('sys:refresh-installed-software'),
+    onInstalledSoftwareChanged: (cb) => {
+      const listener = (_ev: Electron.IpcRendererEvent, snapshot: unknown) =>
+        cb(snapshot as Parameters<typeof cb>[0]);
+      ipcRenderer.on('sys:installed-software-changed', listener);
+      return () => ipcRenderer.removeListener('sys:installed-software-changed', listener);
+    },
+    relaunchAsAdmin: () => ipcRenderer.invoke('sys:relaunch-admin'),
     getLiveTelemetry: () => ipcRenderer.invoke('sys:live-telemetry'),
     syncTraySchedule: (opts) => ipcRenderer.invoke('sys:sync-tray-schedule', opts),
     onScheduledCleanup: (cb) => {
-      const listener = (_ev: Electron.IpcRendererEvent, ts: string) => cb(ts);
+      const listener = (_ev: Electron.IpcRendererEvent, report: unknown) =>
+        cb(report as Parameters<typeof cb>[0]);
       ipcRenderer.on('sys:scheduled-cleanup-done', listener);
       return () => ipcRenderer.removeListener('sys:scheduled-cleanup-done', listener);
+    },
+    onOperationProgress: (cb) => {
+      const listener = (_ev: Electron.IpcRendererEvent, ev: unknown) =>
+        cb(ev as Parameters<typeof cb>[0]);
+      ipcRenderer.on('sys:operation-progress', listener);
+      return () => ipcRenderer.removeListener('sys:operation-progress', listener);
     },
     runFullOptimize: (opts) => ipcRenderer.invoke('sys:run-full-optimize', opts),
     trimMemory: () => ipcRenderer.invoke('sys:trim-memory'),
@@ -38,6 +53,7 @@ const api: DesktopBridgeApi = {
     switchPowerPlan: (opts) => ipcRenderer.invoke('sys:switch-power-plan', opts),
     applyPrivacyTweak: (opts) => ipcRenderer.invoke('sys:apply-privacy-tweak', opts),
     removeAppxPackage: (packageFullName) => ipcRenderer.invoke('sys:remove-appx', packageFullName),
+    scanProgramLeftovers: (program) => ipcRenderer.invoke('sys:scan-program-leftovers', program),
     uninstallProgram: (opts) => ipcRenderer.invoke('sys:uninstall-program', opts),
     restoreBackup: (backupPath) => ipcRenderer.invoke('sys:restore-backup', backupPath),
     switchDnsProvider: (opts) => ipcRenderer.invoke('sys:switch-dns', opts),

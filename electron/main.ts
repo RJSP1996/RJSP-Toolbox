@@ -11,9 +11,13 @@ import {
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  InstalledProgram,
+  JunkCategory,
+  OperationProgressEvent,
   PowerPlanId,
   RegistryIssue,
   RepairTaskId,
+  ScheduledTrayReport,
   ServiceStartupType,
   ServiceStatus,
   StartupItem,
@@ -21,24 +25,29 @@ import type {
 import type { ProcessPriorityClass } from '../src/core/telemetry';
 import {
   applyPrivacyTweakWindows,
+  cleanJunkCategoriesWindows,
   cleanRegistryIssuesWindows,
   collectLiveTelemetry,
   flushDnsCacheWindows,
   getHardwareSpecsWindows,
   getInitialNativeSnapshot,
+  getInstalledSoftwareFingerprintWindows,
   getServicesAndTasksWindows,
   installWingetPackageWindows,
   killProcessWindows,
   listWingetUpdatesWindows,
   quarantinePathsWindows,
+  relaunchAsAdminWindows,
   removeAppxPackageWindows,
   resetNetworkStackWindows,
   restoreBackupWindows,
   runCustomPowerShellWindows,
   runPingSweepWindows,
   runRepairTaskWindows,
+  scanInstalledSoftwareSnapshotWindows,
   scanLargeAndDuplicateFilesNative,
   scanLiveJunkCategories,
+  scanProgramLeftoversWindows,
   scanRegistryIssuesWindows,
   scanStorageTreemapWindows,
   setProcessPriorityWindows,
@@ -66,6 +75,36 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let minimizeToTrayEnabled = true;
 let scheduledTimer: NodeJS.Timeout | null = null;
+let lastScheduledReport: ScheduledTrayReport | null = null;
+let scheduledCadenceLabel = 'Manual';
+let lastSoftwareFingerprint = '';
+let softwareWatchTimer: NodeJS.Timeout | null = null;
+let softwareRefreshInFlight = false;
+let lastFocusRefreshAt = 0;
+
+async function syncInstalledSoftwareIfChanged(force = false): Promise<void> {
+  if (process.platform !== 'win32') return;
+  if (!mainWindow || mainWindow.isDestroyed() || softwareRefreshInFlight) return;
+  softwareRefreshInFlight = true;
+  try {
+    if (!force) {
+      const fp = await getInstalledSoftwareFingerprintWindows();
+      if (!fp) return;
+      if (lastSoftwareFingerprint && fp === lastSoftwareFingerprint) return;
+      lastSoftwareFingerprint = fp;
+    }
+    const snap = await scanInstalledSoftwareSnapshotWindows();
+    if (force) {
+      const fp = await getInstalledSoftwareFingerprintWindows();
+      if (fp) lastSoftwareFingerprint = fp;
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('sys:installed-software-changed', snap);
+    }
+  } finally {
+    softwareRefreshInFlight = false;
+  }
+}
 
 function resolveIconPath(ext: 'ico' | 'png'): string {
   const candidates = [
@@ -199,18 +238,42 @@ function saveWindowBounds(win: BrowserWindow, immediate = false): void {
   }
 }
 
-function setupTray(): void {
-  if (tray) return;
-  const pngPath = resolveIconPath('png');
-  const icon = nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
-  tray = new Tray(icon);
-  tray.setToolTip('RJSP Toolbox · Automated System Optimizer');
+function emitProgress(event: OperationProgressEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('sys:operation-progress', event);
+  }
+}
+
+function formatTrayBytes(bytes: number): string {
+  if (bytes <= 0) return '0 B';
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(0)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+}
+
+function updateTrayMenu(): void {
+  if (!tray) return;
+  const statusLabel = lastScheduledReport
+    ? `Last Auto-Clean: ${formatTrayBytes(lastScheduledReport.cleanedBytes)} · ${lastScheduledReport.trimmedMb} MB RAM`
+    : `Schedule: ${scheduledCadenceLabel}`;
+
   const menu = Menu.buildFromTemplate([
     {
       label: 'Open RJSP Toolbox',
       click: () => {
         mainWindow?.show();
         mainWindow?.focus();
+      },
+    },
+    {
+      label: statusLabel,
+      enabled: false,
+    },
+    { type: 'separator' },
+    {
+      label: 'Run Scheduled Cleanup Now',
+      click: () => {
+        void performScheduledCleanup('tray-manual');
       },
     },
     {
@@ -229,6 +292,50 @@ function setupTray(): void {
     },
   ]);
   tray.setContextMenu(menu);
+}
+
+async function performScheduledCleanup(_trigger: 'timer' | 'tray-manual'): Promise<void> {
+  const junkRes = await cleanJunkCategoriesWindows(
+    {
+      paths: ['%TEMP%', '%LOCALAPPDATA%\\Microsoft\\Windows\\WER\\ReportQueue'],
+      useRecycleBin: true,
+    },
+    emitProgress
+  );
+  const ramRes = await trimStandbyMemoryWindows();
+  const report: ScheduledTrayReport = {
+    timestamp: new Date().toISOString(),
+    cleanedBytes: junkRes.cleanedBytes,
+    filesRemoved: junkRes.filesRemoved,
+    skippedLockedCount: junkRes.skippedLockedCount,
+    trimmedMb: ramRes.trimmedMb,
+  };
+  lastScheduledReport = report;
+  updateTrayMenu();
+  if (tray) {
+    tray.setToolTip(
+      `RJSP Toolbox · Last clean ${formatTrayBytes(report.cleanedBytes)} · ${report.trimmedMb} MB RAM`
+    );
+  }
+  if (Notification.isSupported()) {
+    new Notification({
+      title: 'RJSP Toolbox · Background Maintenance Complete',
+      body: `Quarantined ${formatTrayBytes(report.cleanedBytes)} (${report.filesRemoved} files) and trimmed ${report.trimmedMb} MB standby RAM.`,
+      icon: resolveIconPath('png'),
+    }).show();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('sys:scheduled-cleanup-done', report);
+  }
+}
+
+function setupTray(): void {
+  if (tray) return;
+  const pngPath = resolveIconPath('png');
+  const icon = nativeImage.createFromPath(pngPath).resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('RJSP Toolbox · Automated System Optimizer');
+  updateTrayMenu();
   tray.on('double-click', () => {
     mainWindow?.show();
     mainWindow?.focus();
@@ -299,6 +406,13 @@ function createWindow(): void {
   mainWindow.on('moved', () => {
     if (mainWindow) adaptWindowToCurrentDisplay(mainWindow);
   });
+  mainWindow.on('focus', () => {
+    const now = Date.now();
+    if (now - lastFocusRefreshAt > 2500) {
+      lastFocusRefreshAt = now;
+      void syncInstalledSoftwareIfChanged(false);
+    }
+  });
   mainWindow.on('close', (e) => {
     if (mainWindow) saveWindowBounds(mainWindow, true);
     if (!isQuitting && minimizeToTrayEnabled) {
@@ -355,8 +469,48 @@ if (!gotSingleLock) {
     ipcMain.handle('window:is-maximized', () => mainWindow?.isMaximized() ?? false);
 
     // Native Windows automation IPC
-    ipcMain.handle('sys:initial-state', async () => getInitialNativeSnapshot());
+    ipcMain.handle('sys:initial-state', async () => {
+      const snap = await getInitialNativeSnapshot();
+      if (process.platform === 'win32') {
+        void getInstalledSoftwareFingerprintWindows().then((fp) => {
+          if (fp) lastSoftwareFingerprint = fp;
+        });
+      }
+      return snap;
+    });
+    ipcMain.handle('sys:refresh-installed-software', async () => {
+      const snap = await scanInstalledSoftwareSnapshotWindows();
+      if (process.platform === 'win32') {
+        const fp = await getInstalledSoftwareFingerprintWindows();
+        if (fp) lastSoftwareFingerprint = fp;
+      }
+      return snap;
+    });
+    ipcMain.handle('sys:relaunch-admin', async () => {
+      app.releaseSingleInstanceLock();
+      const res = await relaunchAsAdminWindows(app.getAppPath());
+      if (res.ok) {
+        isQuitting = true;
+        setTimeout(() => app.quit(), 150);
+      } else {
+        app.requestSingleInstanceLock();
+      }
+      return res;
+    });
     ipcMain.handle('sys:live-telemetry', async () => collectLiveTelemetry());
+
+    if (softwareWatchTimer) clearInterval(softwareWatchTimer);
+    softwareWatchTimer = setInterval(() => {
+      if (
+        process.platform === 'win32' &&
+        mainWindow &&
+        !mainWindow.isDestroyed() &&
+        mainWindow.isVisible() &&
+        !mainWindow.isMinimized()
+      ) {
+        void syncInstalledSoftwareIfChanged(false);
+      }
+    }, 5000);
     ipcMain.handle(
       'sys:sync-tray-schedule',
       async (
@@ -364,6 +518,13 @@ if (!gotSingleLock) {
         opts: { minimizeToTray: boolean; scheduledCleanup: string; launchAtStartupMinimized: boolean }
       ) => {
         minimizeToTrayEnabled = opts.minimizeToTray;
+        scheduledCadenceLabel =
+          opts.scheduledCleanup === '6h'
+            ? 'Every 6h'
+            : opts.scheduledCleanup === 'daily'
+              ? 'Daily'
+              : 'Manual';
+        updateTrayMenu();
         await syncWindowsLoginStartup(opts.launchAtStartupMinimized);
 
         if (scheduledTimer) {
@@ -377,17 +538,18 @@ if (!gotSingleLock) {
               ? 24 * 3600 * 1000
               : 0;
         if (cadenceMs > 0) {
-          scheduledTimer = setInterval(async () => {
-            await quarantinePathsWindows(['%TEMP%'], true);
-            await trimStandbyMemoryWindows();
-            mainWindow?.webContents.send('sys:scheduled-cleanup-done', new Date().toISOString());
+          scheduledTimer = setInterval(() => {
+            void performScheduledCleanup('timer');
           }, cadenceMs);
         }
       }
     );
 
     ipcMain.handle('sys:run-full-optimize', async (_ev, opts: { useRecycleBin: boolean }) => {
-      await quarantinePathsWindows(['%TEMP%'], opts.useRecycleBin);
+      await cleanJunkCategoriesWindows(
+        { paths: ['%TEMP%'], useRecycleBin: opts.useRecycleBin },
+        emitProgress
+      );
       await trimStandbyMemoryWindows();
     });
     ipcMain.handle('sys:trim-memory', async () => trimStandbyMemoryWindows());
@@ -402,11 +564,13 @@ if (!gotSingleLock) {
     );
     ipcMain.handle(
       'sys:clean-junk',
-      async (_ev, opts: { paths: string[]; useRecycleBin: boolean }) =>
-        quarantinePathsWindows(opts.paths, opts.useRecycleBin)
+      async (
+        _ev,
+        opts: { paths: string[]; useRecycleBin: boolean; categories?: JunkCategory[] }
+      ) => cleanJunkCategoriesWindows(opts, emitProgress)
     );
     ipcMain.handle('sys:rescan-junk', async () => scanLiveJunkCategories());
-    ipcMain.handle('sys:scan-registry', async () => scanRegistryIssuesWindows());
+    ipcMain.handle('sys:scan-registry', async () => scanRegistryIssuesWindows(emitProgress));
     ipcMain.handle(
       'sys:clean-registry',
       async (_ev, opts: { issues: RegistryIssue[]; backupRegistry: boolean }) =>
@@ -433,6 +597,9 @@ if (!gotSingleLock) {
     ipcMain.handle('sys:remove-appx', async (_ev, packageFullName: string) =>
       removeAppxPackageWindows(packageFullName)
     );
+    ipcMain.handle('sys:scan-program-leftovers', async (_ev, program: InstalledProgram) =>
+      scanProgramLeftoversWindows(program)
+    );
     ipcMain.handle('sys:uninstall-program', async (_ev, opts) => uninstallProgramWindows(opts));
     ipcMain.handle('sys:restore-backup', async (_ev, backupPath: string) =>
       restoreBackupWindows(backupPath)
@@ -448,7 +615,7 @@ if (!gotSingleLock) {
       runPingSweepWindows(activeDnsHost)
     );
     ipcMain.handle('sys:run-repair-task', async (_ev, taskId: RepairTaskId) =>
-      runRepairTaskWindows(taskId)
+      runRepairTaskWindows(taskId, emitProgress)
     );
     ipcMain.handle('sys:hardware-specs', async () => getHardwareSpecsWindows());
     ipcMain.handle('sys:services-tasks', async () => getServicesAndTasksWindows());
@@ -497,6 +664,10 @@ if (!gotSingleLock) {
   app.on('before-quit', () => {
     isQuitting = true;
     if (scheduledTimer) clearInterval(scheduledTimer);
+    if (softwareWatchTimer) {
+      clearInterval(softwareWatchTimer);
+      softwareWatchTimer = null;
+    }
   });
 
   app.on('window-all-closed', () => {

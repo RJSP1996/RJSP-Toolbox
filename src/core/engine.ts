@@ -169,6 +169,9 @@ export function rescanJunkCategories(categories: JunkCategory[]): JunkCategory[]
     'jk-win-update': { sizeBytes: 64_200_000, fileCount: 28 },
     'jk-shader': { sizeBytes: 98_500_000, fileCount: 155 },
     'jk-prefetch': { sizeBytes: 42_100_000, fileCount: 47 },
+    'jk-thumb-cache': { sizeBytes: 28_400_000, fileCount: 18 },
+    'jk-logs-wer': { sizeBytes: 19_600_000, fileCount: 24 },
+    'jk-defender-logs': { sizeBytes: 14_200_000, fileCount: 16 },
   };
 
   return categories.map((cat) => {
@@ -241,6 +244,33 @@ export function filterPrograms(programs: InstalledProgram[], query: string): Ins
   );
 }
 
+export function mergeInstalledPrograms(
+  current: InstalledProgram[],
+  incoming: InstalledProgram[]
+): InstalledProgram[] {
+  const currentMap = new Map<string, InstalledProgram>(
+    current.map((p) => [p.id, p])
+  );
+  return incoming.map((item) => {
+    const existing = currentMap.get(item.id);
+    if (existing && existing.leftovers.length > 0 && item.leftovers.length === 0) {
+      return { ...item, leftovers: existing.leftovers };
+    }
+    return item;
+  });
+}
+
+export function mergeStartupItems(
+  current: StartupItem[],
+  incoming: StartupItem[]
+): StartupItem[] {
+  const incomingIds = new Set(incoming.map((item) => item.id));
+  const preservedDisabled = current.filter(
+    (item) => !item.enabled && !incomingIds.has(item.id)
+  );
+  return [...incoming, ...preservedDisabled];
+}
+
 export function removeProgramAndLeftovers(
   programs: InstalledProgram[],
   programId: string,
@@ -257,6 +287,7 @@ export function removeProgramAndLeftovers(
   return {
     programs: programs.filter((p) => p.id !== programId),
     result: {
+      ok: true,
       programName: target.name,
       reclaimedBytes,
       purgedLeftovers,
@@ -466,6 +497,9 @@ export function parseSettingsProfile(raw: string, fallback: AppSettings): AppSet
     ignoredJunkCategoryIds: Array.isArray(candidate.ignoredJunkCategoryIds)
       ? candidate.ignoredJunkCategoryIds.map(String)
       : fallback.ignoredJunkCategoryIds,
+    ignoredRegistryKeys: Array.isArray(candidate.ignoredRegistryKeys)
+      ? candidate.ignoredRegistryKeys.map(String)
+      : fallback.ignoredRegistryKeys,
     ignoredPathPatterns: Array.isArray(candidate.ignoredPathPatterns)
       ? candidate.ignoredPathPatterns.map(String)
       : fallback.ignoredPathPatterns,

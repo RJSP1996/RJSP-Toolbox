@@ -18,12 +18,24 @@ var api = {
   },
   system: {
     getInitialState: () => import_electron.ipcRenderer.invoke("sys:initial-state"),
+    refreshInstalledSoftware: () => import_electron.ipcRenderer.invoke("sys:refresh-installed-software"),
+    onInstalledSoftwareChanged: (cb) => {
+      const listener = (_ev, snapshot) => cb(snapshot);
+      import_electron.ipcRenderer.on("sys:installed-software-changed", listener);
+      return () => import_electron.ipcRenderer.removeListener("sys:installed-software-changed", listener);
+    },
+    relaunchAsAdmin: () => import_electron.ipcRenderer.invoke("sys:relaunch-admin"),
     getLiveTelemetry: () => import_electron.ipcRenderer.invoke("sys:live-telemetry"),
     syncTraySchedule: (opts) => import_electron.ipcRenderer.invoke("sys:sync-tray-schedule", opts),
     onScheduledCleanup: (cb) => {
-      const listener = (_ev, ts) => cb(ts);
+      const listener = (_ev, report) => cb(report);
       import_electron.ipcRenderer.on("sys:scheduled-cleanup-done", listener);
       return () => import_electron.ipcRenderer.removeListener("sys:scheduled-cleanup-done", listener);
+    },
+    onOperationProgress: (cb) => {
+      const listener = (_ev, ev) => cb(ev);
+      import_electron.ipcRenderer.on("sys:operation-progress", listener);
+      return () => import_electron.ipcRenderer.removeListener("sys:operation-progress", listener);
     },
     runFullOptimize: (opts) => import_electron.ipcRenderer.invoke("sys:run-full-optimize", opts),
     trimMemory: () => import_electron.ipcRenderer.invoke("sys:trim-memory"),
@@ -39,6 +51,7 @@ var api = {
     switchPowerPlan: (opts) => import_electron.ipcRenderer.invoke("sys:switch-power-plan", opts),
     applyPrivacyTweak: (opts) => import_electron.ipcRenderer.invoke("sys:apply-privacy-tweak", opts),
     removeAppxPackage: (packageFullName) => import_electron.ipcRenderer.invoke("sys:remove-appx", packageFullName),
+    scanProgramLeftovers: (program) => import_electron.ipcRenderer.invoke("sys:scan-program-leftovers", program),
     uninstallProgram: (opts) => import_electron.ipcRenderer.invoke("sys:uninstall-program", opts),
     restoreBackup: (backupPath) => import_electron.ipcRenderer.invoke("sys:restore-backup", backupPath),
     switchDnsProvider: (opts) => import_electron.ipcRenderer.invoke("sys:switch-dns", opts),

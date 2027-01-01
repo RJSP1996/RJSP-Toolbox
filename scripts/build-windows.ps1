@@ -403,8 +403,31 @@ try {
         throw "Expected installer executable was not created at $InstallerPath"
     }
 
-    Write-Host "SUCCESS: Hassle-free installer ready at $InstallerPath" -ForegroundColor Green
-    Get-Item $InstallerPath | Format-Table Name, Length, LastWriteTime
+    # Package portable no-install ZIP alongside NSIS installer
+    $PortableZipPath = Join-Path $RootDir "release\RJSP-Toolbox-Portable-$AppVersion-win-x64.zip"
+    if (Test-Path $PortableZipPath) {
+        Remove-Item -Path $PortableZipPath -Force -ErrorAction SilentlyContinue
+    }
+    $SevenZaPortable = Join-Path $PackagerDir "node_modules\7zip-bin\win\x64\7za.exe"
+    if (Test-Path $SevenZaPortable) {
+        Write-Host "      Packaging Portable no-install ZIP via 7za.exe..." -ForegroundColor Gray
+        Push-Location $UnpackedDir
+        try {
+            Invoke-Checked "Create Portable ZIP" { & $SevenZaPortable a -tzip -mx=7 -y $PortableZipPath "*" *> $null }
+        }
+        finally {
+            Pop-Location
+        }
+    } else {
+        Write-Host "      Packaging Portable no-install ZIP via Compress-Archive..." -ForegroundColor Gray
+        Compress-Archive -Path (Join-Path $UnpackedDir "*") -DestinationPath $PortableZipPath -CompressionLevel Optimal -Force
+    }
+    if (-not (Test-Path $PortableZipPath)) {
+        throw "Expected portable ZIP archive was not created at $PortableZipPath"
+    }
+
+    Write-Host "SUCCESS: Installer (.exe) & Portable (.zip) ready inside release\:" -ForegroundColor Green
+    Get-Item @($InstallerPath, $PortableZipPath) | Format-Table Name, Length, LastWriteTime
 }
 catch {
     Write-Host ""

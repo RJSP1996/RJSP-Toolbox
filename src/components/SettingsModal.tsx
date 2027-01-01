@@ -512,6 +512,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   )}
                 </span>
+                <span>
+                  Registry ignored:{' '}
+                  <strong className="font-mono text-[#E5E7EB]">
+                    {settings.ignoredRegistryKeys.length}
+                  </strong>
+                  {settings.ignoredRegistryKeys.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ ignoredRegistryKeys: [] })}
+                      className="ml-1.5 text-[var(--accent-text)] hover:underline"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </span>
               </div>
             </div>
 

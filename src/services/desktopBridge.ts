@@ -1,23 +1,30 @@
 import { createInitialToolboxState, DEFAULT_APP_SETTINGS } from '../core/data';
 import type {
+  ActionResult,
   AppxPackageItem,
   HardwareSpecsSnapshot,
   InstalledProgram,
   JunkCategory,
+  JunkCleanResult,
+  OperationProgressEvent,
   PowerPlanId,
   PowerPlanOption,
+  PrivacyTweakApplyResult,
+  ProgramLeftover,
   RegistryCleanResult,
   RegistryIssue,
   RepairRunResult,
   RepairTaskId,
   ScannedFileItem,
   ScheduledTaskItem,
+  ScheduledTrayReport,
   ScriptExecutionResult,
   ServiceStartupType,
   ServiceStatus,
   StartupItem,
   StorageNode,
   ToolboxState,
+  UninstallResult,
   WindowsServiceItem,
   WingetPackageItem,
 } from '../core/types';
@@ -50,12 +57,21 @@ export interface LiveSystemTelemetrySnapshot {
   processes?: ProcessEntry[];
 }
 
+export interface InstalledSoftwareSnapshot {
+  startupItems: StartupItem[];
+  programs: InstalledProgram[];
+  appxPackages: AppxPackageItem[];
+}
+
 export interface NativeInitialSnapshot {
+  isAdmin?: boolean;
   startupItems?: StartupItem[];
   junkCategories?: JunkCategory[];
   programs?: InstalledProgram[];
   powerPlans?: PowerPlanOption[];
   appxPackages?: AppxPackageItem[];
+  privacyTweaksState?: Record<string, boolean>;
+  storageRoots?: StorageNode[];
   metrics?: {
     memoryTotalGb?: number;
     memoryUsedGb?: number;
@@ -74,25 +90,30 @@ export interface DesktopBridgeApi {
   };
   system: {
     getInitialState?: () => Promise<NativeInitialSnapshot | null>;
+    refreshInstalledSoftware?: () => Promise<InstalledSoftwareSnapshot | null>;
+    onInstalledSoftwareChanged?: (cb: (snapshot: InstalledSoftwareSnapshot) => void) => () => void;
+    relaunchAsAdmin?: () => Promise<ActionResult | boolean>;
     getLiveTelemetry?: () => Promise<LiveSystemTelemetrySnapshot | null>;
     syncTraySchedule?: (opts: {
       minimizeToTray: boolean;
       scheduledCleanup: string;
       launchAtStartupMinimized: boolean;
     }) => Promise<void>;
-    onScheduledCleanup?: (cb: (ts: string) => void) => () => void;
+    onScheduledCleanup?: (cb: (report: ScheduledTrayReport | string) => void) => () => void;
+    onOperationProgress?: (cb: (event: OperationProgressEvent) => void) => () => void;
     runFullOptimize?: (opts: { useRecycleBin: boolean }) => Promise<void>;
     trimMemory?: () => Promise<{ ok: boolean; trimmedMb?: number }>;
-    killProcess?: (pid: number) => Promise<boolean>;
+    killProcess?: (pid: number) => Promise<ActionResult | boolean>;
     setProcessPriority?: (opts: {
       pid: number;
       priority: ProcessPriorityClass;
-    }) => Promise<boolean>;
+    }) => Promise<ActionResult | boolean>;
     toggleStartupItem?: (item: StartupItem) => Promise<boolean>;
     cleanJunkCategories?: (opts: {
       paths: string[];
       useRecycleBin: boolean;
-    }) => Promise<boolean>;
+      categories?: JunkCategory[];
+    }) => Promise<JunkCleanResult | boolean>;
     rescanJunk?: () => Promise<JunkCategory[] | null>;
     scanRegistryIssues?: () => Promise<RegistryIssue[] | null>;
     cleanRegistryIssues?: (opts: {
@@ -103,25 +124,29 @@ export interface DesktopBridgeApi {
     quarantineFilePaths?: (opts: {
       paths: string[];
       useRecycleBin: boolean;
-    }) => Promise<boolean>;
+    }) => Promise<ActionResult | boolean>;
     switchPowerPlan?: (opts: { planId: PowerPlanId; guid: string }) => Promise<boolean>;
-    applyPrivacyTweak?: (opts: { tweakId: string; enabled: boolean }) => Promise<boolean>;
-    removeAppxPackage?: (packageFullName: string) => Promise<boolean>;
+    applyPrivacyTweak?: (opts: {
+      tweakId: string;
+      enabled: boolean;
+    }) => Promise<PrivacyTweakApplyResult | boolean>;
+    removeAppxPackage?: (packageFullName: string) => Promise<ActionResult | boolean>;
+    scanProgramLeftovers?: (program: InstalledProgram) => Promise<ProgramLeftover[]>;
     uninstallProgram?: (opts: {
       program: InstalledProgram;
       createRestorePoint: boolean;
       backupRegistry: boolean;
       purgeLeftovers: boolean;
       quarantineToRecycleBin: boolean;
-    }) => Promise<boolean>;
+    }) => Promise<UninstallResult | boolean>;
     restoreBackup?: (backupPath: string) => Promise<boolean>;
     switchDnsProvider?: (opts: {
       primary: string;
       secondary: string;
       isDhcp: boolean;
-    }) => Promise<boolean>;
-    flushDnsCache?: () => Promise<boolean>;
-    resetNetworkStack?: () => Promise<boolean>;
+    }) => Promise<ActionResult | boolean>;
+    flushDnsCache?: () => Promise<ActionResult | boolean>;
+    resetNetworkStack?: () => Promise<ActionResult | boolean>;
     runPingSweep?: (activeDnsHost: string) => Promise<PingResult[] | null>;
     runRepairTask?: (taskId: RepairTaskId) => Promise<RepairRunResult>;
     getHardwareSpecs?: () => Promise<HardwareSpecsSnapshot | null>;
@@ -134,8 +159,11 @@ export interface DesktopBridgeApi {
       name: string;
       status?: ServiceStatus;
       startupType?: ServiceStartupType;
-    }) => Promise<boolean>;
-    setScheduledTaskState?: (opts: { taskPath: string; enabled: boolean }) => Promise<boolean>;
+    }) => Promise<ActionResult | boolean>;
+    setScheduledTaskState?: (opts: {
+      taskPath: string;
+      enabled: boolean;
+    }) => Promise<ActionResult | boolean>;
     listWingetUpdates?: () => Promise<WingetPackageItem[] | null>;
     upgradeWingetPackage?: (packageId: string) => Promise<{ ok: boolean; output: string }>;
     installWingetPackage?: (packageId: string) => Promise<{ ok: boolean; output: string }>;

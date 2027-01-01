@@ -33,9 +33,12 @@ interface PerformanceMonitorTabProps {
   tempAlertThresholdC: number;
   onChangeInterval: (ms: 1000 | 2000 | 5000) => void;
   onTogglePause: () => void;
-  onTrimMemory: () => void;
-  onEndProcess: (pid: number) => ProcessEntry | null;
-  onChangeProcessPriority: (pid: number, priority: ProcessPriorityClass) => ProcessEntry | null;
+  onTrimMemory: () => Promise<{ ok: boolean; trimmedMb?: number }> | void;
+  onEndProcess: (pid: number) => Promise<{ ok: boolean; entry?: ProcessEntry; error?: string }>;
+  onChangeProcessPriority: (
+    pid: number,
+    priority: ProcessPriorityClass
+  ) => Promise<{ ok: boolean; entry?: ProcessEntry; error?: string }>;
   onNavigateTab: (tab: TabId) => void;
 }
 
@@ -63,7 +66,8 @@ export const PerformanceMonitorTab: React.FC<PerformanceMonitorTabProps> = ({
 }) => {
   const [procQuery, setProcQuery] = useState('');
   const [sortBy, setSortBy] = useState<'ram' | 'cpu' | 'name'>('ram');
-  const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [busyPid, setBusyPid] = useState<number | null>(null);
+  const [actionBanner, setActionBanner] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
 
   const latest = history[history.length - 1];
   const cpuSeries = useMemo(() => history.map((h) => h.cpuPercent), [history]);
@@ -89,19 +93,45 @@ export const PerformanceMonitorTab: React.FC<PerformanceMonitorTabProps> = ({
   const isGpuHot = latest.gpuTempCelsius >= tempAlertThresholdC;
   const thermalWarning = isCpuHot || isGpuHot;
 
-  const handleTerminate = (pid: number) => {
-    const terminated = onEndProcess(pid);
-    if (terminated) {
-      setActionBanner(
-        `Terminated ${terminated.name} (PID ${terminated.pid}) and reclaimed ${terminated.memoryMb} MB active RAM.`
-      );
+  const handleTerminate = async (pid: number) => {
+    if (busyPid !== null) return;
+    setBusyPid(pid);
+    try {
+      const res = await onEndProcess(pid);
+      if (res.ok && res.entry) {
+        setActionBanner({
+          tone: 'ok',
+          text: `Terminated ${res.entry.name} (PID ${res.entry.pid}) and reclaimed ${res.entry.memoryMb} MB active RAM.`,
+        });
+      } else {
+        setActionBanner({
+          tone: 'warn',
+          text: res.error || `Failed to terminate PID ${pid} (protected process or requires Administrator).`,
+        });
+      }
+    } finally {
+      setBusyPid(null);
     }
   };
 
-  const handlePriorityChange = (pid: number, priority: ProcessPriorityClass) => {
-    const updated = onChangeProcessPriority(pid, priority);
-    if (updated) {
-      setActionBanner(`Updated ${updated.name} (PID ${updated.pid}) scheduling to ${priority}.`);
+  const handlePriorityChange = async (pid: number, priority: ProcessPriorityClass) => {
+    if (busyPid !== null) return;
+    setBusyPid(pid);
+    try {
+      const res = await onChangeProcessPriority(pid, priority);
+      if (res.ok && res.entry) {
+        setActionBanner({
+          tone: 'ok',
+          text: `Updated ${res.entry.name} (PID ${res.entry.pid}) scheduling to ${priority}.`,
+        });
+      } else {
+        setActionBanner({
+          tone: 'warn',
+          text: res.error || `Unable to update priority for PID ${pid} (Administrator privileges may be required).`,
+        });
+      }
+    } finally {
+      setBusyPid(null);
     }
   };
 
@@ -174,9 +204,16 @@ export const PerformanceMonitorTab: React.FC<PerformanceMonitorTabProps> = ({
 
           <button
             type="button"
-            onClick={() => {
-              onTrimMemory();
-              setActionBanner('Trimmed standby working-set memory across background pages.');
+            onClick={async () => {
+              const res = await onTrimMemory();
+              const trimmedText =
+                res && typeof res.trimmedMb === 'number' && res.trimmedMb > 0
+                  ? `Trimmed ${res.trimmedMb} MB standby working-set memory.`
+                  : 'Trimmed standby working-set memory across background pages.';
+              setActionBanner({
+                tone: res && res.ok === false ? 'warn' : 'ok',
+                text: res && res.ok === false ? 'Standby memory trim failed.' : trimmedText,
+              });
             }}
             className="btn-press flex h-9 items-center gap-1.5 rounded-lg bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap"
           >
@@ -211,17 +248,25 @@ export const PerformanceMonitorTab: React.FC<PerformanceMonitorTabProps> = ({
 
       {actionBanner && (
         <div
-          className="flex items-center justify-between gap-3 rounded-lg border border-[#2F3B36] bg-[#1C2622] px-4 py-2.5 text-xs text-[#A7F3D0]"
+          className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs ${
+            actionBanner.tone === 'warn'
+              ? 'border-[#523D22] bg-[#271F14] text-[#FDE68A]'
+              : 'border-[#2F3B36] bg-[#1C2622] text-[#A7F3D0]'
+          }`}
           aria-live="polite"
         >
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
-            <span>{actionBanner}</span>
+            {actionBanner.tone === 'warn' ? (
+              <AlertTriangle className="h-4 w-4 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-[#34D399]" aria-hidden="true" />
+            )}
+            <span>{actionBanner.text}</span>
           </div>
           <button
             type="button"
             onClick={() => setActionBanner(null)}
-            className="text-xs text-[#88A89A] hover:text-white"
+            className="text-xs opacity-75 hover:opacity-100"
           >
             Dismiss
           </button>
@@ -536,10 +581,10 @@ export const PerformanceMonitorTab: React.FC<PerformanceMonitorTabProps> = ({
                     <span className="sr-only">Priority for {proc.name}</span>
                     <select
                       aria-label={`Priority for ${proc.name}`}
-                      disabled={proc.protectedProcess}
+                      disabled={proc.protectedProcess || busyPid === proc.pid}
                       value={proc.priority}
                       onChange={(e) =>
-                        handlePriorityChange(proc.pid, e.target.value as ProcessPriorityClass)
+                        void handlePriorityChange(proc.pid, e.target.value as ProcessPriorityClass)
                       }
                       className="h-7 rounded-md border border-[#323640] bg-[#17181C] px-2 text-[11px] font-medium text-[#D1D5DB] focus:border-[var(--accent-primary)] focus:outline-none disabled:opacity-45"
                     >
@@ -553,8 +598,8 @@ export const PerformanceMonitorTab: React.FC<PerformanceMonitorTabProps> = ({
 
                   <button
                     type="button"
-                    disabled={proc.protectedProcess}
-                    onClick={() => handleTerminate(proc.pid)}
+                    disabled={proc.protectedProcess || busyPid === proc.pid}
+                    onClick={() => void handleTerminate(proc.pid)}
                     aria-label={`End task ${proc.name}`}
                     className="btn-press inline-flex h-8 items-center gap-1.5 rounded-md border border-[#3B3E47] bg-[#252830] px-3 text-xs font-medium text-[#E5E7EB] hover:border-[#7F363B] hover:bg-[#3A2225] hover:text-white disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap"
                   >

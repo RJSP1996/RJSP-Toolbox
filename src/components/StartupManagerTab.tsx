@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Search, Zap, CheckCircle2, Lock, Shield, ShieldCheck } from 'lucide-react';
+import { Search, Zap, CheckCircle2, Lock, Shield, ShieldCheck, RefreshCw } from 'lucide-react';
 import {
   calculateStartupSummary,
   filterStartupItems,
@@ -13,6 +13,7 @@ interface StartupManagerTabProps {
   onToggleItem: (id: string) => void;
   onToggleIgnoreStartup: (id: string) => void;
   onAutoOptimizeStartup: () => { disabledCount: number; bootSavedSeconds: number };
+  onRefreshStartup?: () => Promise<void>;
 }
 
 export const StartupManagerTab: React.FC<StartupManagerTabProps> = ({
@@ -21,10 +22,12 @@ export const StartupManagerTab: React.FC<StartupManagerTabProps> = ({
   onToggleItem,
   onToggleIgnoreStartup,
   onAutoOptimizeStartup,
+  onRefreshStartup,
 }) => {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | StartupImpact | 'enabled' | 'disabled'>('all');
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const ignoredSet = useMemo(() => new Set(ignoredStartupIds), [ignoredStartupIds]);
 
   const summary = useMemo(() => calculateStartupSummary(items), [items]);
@@ -74,14 +77,39 @@ export const StartupManagerTab: React.FC<StartupManagerTabProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleAutoOptimize}
-          className="btn-press flex h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap shrink-0"
-        >
-          <Zap className="h-4 w-4" aria-hidden="true" />
-          <span>Auto-Optimize Startup</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onRefreshStartup && (
+            <button
+              type="button"
+              disabled={isRefreshing}
+              onClick={async () => {
+                setIsRefreshing(true);
+                try {
+                  await onRefreshStartup();
+                  setBannerMessage('Refreshed live Windows startup entries.');
+                } finally {
+                  setIsRefreshing(false);
+                }
+              }}
+              aria-label="Refresh startup entries"
+              className="btn-press inline-flex h-10 items-center gap-1.5 rounded-lg border border-[#343842] bg-[#262930] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2E323B] disabled:opacity-50 whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>Refresh</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={handleAutoOptimize}
+            className="btn-press flex h-10 items-center gap-2 rounded-lg bg-[var(--accent-primary)] px-4 text-xs font-semibold text-white hover:bg-[var(--accent-hover)] whitespace-nowrap"
+          >
+            <Zap className="h-4 w-4" aria-hidden="true" />
+            <span>Auto-Optimize Startup</span>
+          </button>
+        </div>
       </section>
 
       {bannerMessage && (
